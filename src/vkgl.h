@@ -29,6 +29,7 @@ struct VkglFrontend {
 	void (*unlockQueue)(void* handle);
 	uint32_t (*syncIndex)(void* handle);
 	uint32_t (*syncIndexMask)(void* handle);
+	void (*waitSyncIndex)(void* handle);
 };
 
 // A device the frontend uses as well (libretro's context negotiation): on gpu, or the best GPU when

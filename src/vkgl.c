@@ -3155,6 +3155,10 @@ unsigned vkglFrontendFramebuffer(int width, int height) {
 	}
 	count = count ? count : 1;
 	V.pictureIndex = V.external && V.frontend.syncIndex ? (int) (V.frontend.syncIndex(V.frontend.handle) % (uint32_t) count) : 0;
+	// (the frontend may still be drawing the picture it was last given in this slot)
+	if (V.external && V.frontend.waitSyncIndex) {
+		V.frontend.waitSyncIndex(V.frontend.handle);
+	}
 	struct Img* img = &V.picture[V.pictureIndex];
 	if (!img->image || img->width != width || img->height != height) {
 		passEnd();

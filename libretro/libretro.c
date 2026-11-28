@@ -817,6 +817,10 @@ static uint32_t vulkanSyncIndexMask(void* handle) {
 	return vulkan->get_sync_index_mask(handle);
 }
 
+static void vulkanWaitSyncIndex(void* handle) {
+	vulkan->wait_sync_index(handle);
+}
+
 static void vulkanReset(void) {
 	hwReady = false;
 	if (!environment(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, (void*) &vulkan) || !vulkan ||
@@ -827,7 +831,7 @@ static void vulkanReset(void) {
 	struct VkglFrontend fe = { vulkan->instance, vulkan->gpu, vulkan->device, vulkan->queue, vulkan->queue_index,
 		                       vulkan->get_instance_proc_addr, vulkan->get_device_proc_addr, vulkan->handle,
 		                       vulkan->lock_queue ? vulkanLock : NULL, vulkan->unlock_queue ? vulkanUnlock : NULL,
-		                       vulkanSyncIndex, vulkanSyncIndexMask };
+		                       vulkanSyncIndex, vulkanSyncIndexMask, vulkan->wait_sync_index ? vulkanWaitSyncIndex : NULL };
 	char error[256] = "";
 	if (!vkglCreate(&fe, error, sizeof(error))) {
 		logMessage(RETRO_LOG_ERROR, error);
@@ -1040,11 +1044,14 @@ static unsigned frontendFramebuffer(int width, int height, bool* flip) {
 
 // The picture drawn to the frontend's framebuffer goes out (with Vulkan, its image handed over).
 static void frontendShow(unsigned width, unsigned height) {
+	bool given = true;
 #ifdef ARMN64_VULKAN
-	if (vulkanContext && vulkan) {
-		struct retro_vulkan_image image;
+	if (vulkanContext) {
+		// (the frontend keeps the pointer and reads it when it draws the frame, after retro_run)
+		static struct retro_vulkan_image image;
 		VkImage handle;
-		if (vkglPicture(&handle, &image.image_view, &image.image_layout, &image.create_info)) {
+		given = vulkan && vkglPicture(&handle, &image.image_view, &image.image_layout, &image.create_info);
+		if (given) {
 			vulkan->set_image(vulkan->handle, &image, 0, NULL, vulkan->queue_index);
 		}
 	}
@@ -1052,7 +1059,8 @@ static void frontendShow(unsigned width, unsigned height) {
 	if (vkFrontend) {
 		vkPresentSubmit();
 	}
-	videoRefresh(RETRO_HW_FRAME_BUFFER_VALID, width, height, 0);
+	// Without an image set, the frontend shows the last frame again.
+	videoRefresh(given ? RETRO_HW_FRAME_BUFFER_VALID : NULL, width, height, 0);
 }
 
 // The VI's picture into the frontend's framebuffer, upside down for GL: from the GL buffer the GPU
