@@ -4186,7 +4186,8 @@ void rdpCommands(struct N64* n, const uint64_t* list, size_t count) {
 }
 
 // The RDP as a save state keeps it (once rdpWait has run). With renderer threads the main thread skips
-// texture loads and draws, so the state is renderer 0's, with the latest combiner output of any.
+// texture loads and draws, so the state is renderer 0's, with the latest combiner output of any, and
+// the main thread's timing (its clocks decide when the game sees the RDP done).
 void rdpStateGet(struct N64* n, struct RDP* out) {
 	struct RDP* r = n->rdp;
 	struct Renderers* all = r->renderers;
@@ -4202,7 +4203,8 @@ void rdpStateGet(struct N64* n, struct RDP* out) {
 			out->lastCombined = other->lastCombined;
 		}
 	}
-	out->clocks = r->clocks, out->tmemGen = r->tmemGen, out->stateGen = r->stateGen;
+	out->clocks = r->clocks, out->clockPart = r->clockPart, out->zPass = r->zPass, out->zPixels = r->zPixels;
+	out->tmemGen = r->tmemGen, out->stateGen = r->stateGen;
 	out->rowIndex = r->rowIndex, out->rowCount = r->rowCount;
 	out->renderers = r->renderers, out->gpu = r->gpu, out->tmemSource = r->tmemSource;
 }
