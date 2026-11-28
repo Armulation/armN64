@@ -856,6 +856,8 @@ void rdpStateGet(struct N64*, struct RDP* out);
 size_t hleStateSize(void);
 size_t hleSize(void);
 size_t audioHleStateSize(void);
+struct hle_t;
+void audioHleStateGet(const struct hle_t*, void* out);
 size_t n64StateSize(const struct N64*);
 bool n64StateSave(struct N64*, void* data, size_t size, bool quick);
 bool n64StateLoad(struct N64*, const void* data, size_t size, bool quick);

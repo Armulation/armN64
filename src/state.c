@@ -54,6 +54,44 @@ static void header(struct StateHeader* h, uint32_t has, uint32_t ram) {
 		                        (uint32_t) audioHleStateSize(), has, ram };
 }
 
+// A field of struct N64 in a state's machine (the bytes after the header), where the parts left out
+// (notSaved) move it down: value, or zeros.
+static void place(uint8_t* machine, size_t offset, const void* value, size_t size) {
+	size_t skipped = 0;
+	for (size_t i = 0; i < PARTS && notSaved[i].from <= offset; ++i) {
+		skipped += notSaved[i].to - notSaved[i].from;
+	}
+	value ? memcpy(machine + offset - skipped, value, size) : memset(machine + offset - skipped, 0, size);
+}
+#define PLACE(field, value) place(machine, offsetof(struct N64, field), (value), sizeof(((struct N64*) 0)->field))
+#define BLANK(field) PLACE(field, NULL)
+
+// What a load takes from the running machine (n64StateLoad) saved as zeros, so two machines in the
+// same state save the same bytes: netplay compares states by their checksums, and pointers, compiled
+// code's bookkeeping and the host's FPU mode differ from one machine (and CPU) to the next. compat
+// and fast stay: a load reads them.
+static void blankRunning(uint8_t* machine) {
+	BLANK(rdram), BLANK(hidden), BLANK(rom), BLANK(romSize), BLANK(cheat.flash);
+	BLANK(rdp), BLANK(hle), BLANK(hleAudio), BLANK(isViewer);
+	BLANK(hleCheck), BLANK(gfxRsp), BLANK(hleShortTasks), BLANK(fle), BLANK(slice), BLANK(accuracy), BLANK(opCycles);
+	BLANK(emulatorLike), BLANK(rspPlainTiming), BLANK(ocWantNum), BLANK(ocWantDen);
+	BLANK(pageFlags), BLANK(rdpPending), BLANK(dirtyPages);
+	BLANK(blockGen), BLANK(codeGen), BLANK(useBlocks), BLANK(useJit);
+	BLANK(jitArena), BLANK(jitUsed), BLANK(jitEnter), BLANK(jitLeave), BLANK(jitRedispatch);
+	BLANK(links), BLANK(linkCount), BLANK(linkCap), BLANK(linkGen), BLANK(vpages), BLANK(vpageFillCount);
+	BLANK(useRspJit), BLANK(rspArena), BLANK(rspUsed), BLANK(rspEnter), BLANK(rspLeave), BLANK(rspCodeGen);
+	BLANK(rdpTap), BLANK(rdpThreads), BLANK(rdpGpu), BLANK(rdpGl), BLANK(glr), BLANK(glrScale);
+	BLANK(rspThread), BLANK(rspWindow), BLANK(viGpu), BLANK(viFilters), BLANK(viGles), BLANK(viSharedProgram);
+	BLANK(pictureGles), BLANK(pictureBinding), BLANK(pictureRgba), BLANK(skip.on), BLANK(skip.automatic);
+	BLANK(lastPicture), BLANK(viKept), BLANK(viPool), BLANK(lastWidth), BLANK(lastHeight), BLANK(settings);
+	BLANK(audio), BLANK(audioCapacity), BLANK(audioCount), BLANK(plugged), BLANK(pak), BLANK(pad);
+	for (int i = 0; i < 4; ++i) {
+		BLANK(tpak[i].cart.rom), BLANK(tpak[i].cart.romSize);
+	}
+	BLANK(unimplemented), BLANK(stats), BLANK(dd.ipl), BLANK(dd.disk), BLANK(dd.diskSize), BLANK(idle.enabled);
+	BLANK(catchingUp), BLANK(saveDirty), BLANK(cpu.mxcsr);
+}
+
 // Copies size bytes from from (or zeros) to *at and moves on.
 static void put(uint8_t** at, const void* from, size_t size) {
 	from ? memcpy(*at, from, size) : memset(*at, 0, size);
@@ -136,6 +174,23 @@ bool n64StateSave(struct N64* n, void* data, size_t size, bool quick) {
 		from = notSaved[i].to;
 	}
 	put(&at, (const uint8_t*) n + from, sizeof(*n) - from);
+	uint8_t* const machine = at - machineSize();
+	blankRunning(machine);
+	// Without the D-cache's data kept (mle and hle, where RDRAM has it), what the lines hold isn't
+	// used, and a load to lle fills them from RDRAM (cpuCachesFromState).
+	if (n->compat || n->fast) {
+		BLANK(cpu.dcacheData);
+	}
+	// The timer's check as the CPU makes it before its next instruction (cpuStep, cpuJitReady): where
+	// it was made last depends on where compiled code ends its blocks, which differs between the
+	// recompilers, and the machine goes on the same either way.
+	uint32_t const now = cpuCount(n), last = n->cpu.lastCount;
+	uint64_t cause = n->cpu.cop0[CP0_CAUSE];
+	if ((uint32_t) ((uint32_t) n->cpu.cop0[CP0_COMPARE] - last - 1) < now - last) {
+		cause |= 0x8000;
+	}
+	PLACE(cpu.lastCount, &now);
+	PLACE(cpu.cop0[CP0_CAUSE], &cause);
 	put(&at, n->rdram, ram);
 	if (keepGl) {
 		put(&at, NULL, ram / 8);
@@ -146,11 +201,23 @@ bool n64StateSave(struct N64* n, void* data, size_t size, bool quick) {
 	struct RDP* rdp = n->rdp ? malloc(sizeof(*rdp)) : NULL;
 	if (rdp) {
 		rdpStateGet(n, rdp);
+		// (pointers, which a load makes again: rdpStateLoad)
+		rdp->tmemSource = NULL, rdp->renderers = NULL, rdp->gpu = NULL;
+		for (int i = 0; i < 2; ++i) {
+			struct Stage* s = &rdp->stage[i];
+			s->a.v = s->b.v = s->m.v = s->d.v = NULL;
+			memset(s->alpha, 0, sizeof(s->alpha));
+		}
 	}
 	put(&at, rdp, sizeof(struct RDP));
 	free(rdp);
 	put(&at, n->hle, hleStateSize());
-	put(&at, n->hleAudio, audioHleStateSize());
+	if (n->hleAudio) {
+		audioHleStateGet(n->hleAudio, at);
+		at += audioHleStateSize();
+	} else {
+		put(&at, NULL, audioHleStateSize());
+	}
 	return true;
 }
 
@@ -200,6 +267,7 @@ bool n64StateLoad(struct N64* n, const void* data, size_t size, bool quick) {
 	// The same TLB maps the same: the code for each address and the pages found stand.
 	bool const sameTlb = !memcmp(n->cpu.tlb, was->cpu.tlb, sizeof(n->cpu.tlb));
 	n->blockGen = was->blockGen + !sameTlb;
+	n->codeGen = was->codeGen + 1;
 	n->useBlocks = was->useBlocks, n->useJit = was->useJit;
 	n->jitArena = was->jitArena, n->jitUsed = was->jitUsed, n->jitEnter = was->jitEnter, n->jitLeave = was->jitLeave;
 	n->jitRedispatch = was->jitRedispatch;

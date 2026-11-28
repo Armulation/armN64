@@ -285,3 +285,12 @@ size_t audioHleStateSize(void)
 {
     return sizeof(struct hle_t);
 }
+
+/* A state's copy: its pointers, which each task sets again (audioHleRun), as zeros. */
+void audioHleStateGet(const struct hle_t* hle, void* out)
+{
+    struct hle_t* copy = out;
+    memcpy(copy, hle, sizeof(*copy));
+    copy->dram = copy->dram_dirty = copy->dmem = NULL;
+    copy->user_defined = NULL;
+}
