@@ -1,7 +1,7 @@
 # glslang (Khronos), compiling the Vulkan renderer's shaders: its GLSL front end and SPIR-V back end
-# built from ARMN64_GLSLANG_DIR's sources (16.5.0), with no CMake of its own (it asks for a newer
+# built from GLSLANG_DIR's sources (16.5.0), with no CMake of its own (it asks for a newer
 # CMake than the builds have).
-set(GLSLANG ${ARMN64_GLSLANG_DIR})
+set(GLSLANG ${GLSLANG_DIR})
 file(WRITE ${CMAKE_BINARY_DIR}/glslang-info/glslang/build_info.h
 	"#ifndef GLSLANG_BUILD_INFO\n#define GLSLANG_BUILD_INFO\n"
 	"#define GLSLANG_VERSION_MAJOR 16\n#define GLSLANG_VERSION_MINOR 5\n#define GLSLANG_VERSION_PATCH 0\n#define GLSLANG_VERSION_FLAVOR \"\"\n"

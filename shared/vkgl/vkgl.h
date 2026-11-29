@@ -7,6 +7,9 @@
 // The GL that the GL renderer (glr.c) and the core's picture code use, done with Vulkan: one device,
 // either the frontend's or one of its own, its GL objects and state kept here. A GL name of any kind
 // is only valid with the context that made it.
+//
+// Built in the core, with VKGL_NAME defined as its name ("armN64") and glesCacheDirectory() from its
+// gles.c, the Vulkan headers and glslang (glslang.cmake, from GLSLANG_DIR).
 
 #include <stdbool.h>
 #include <stdint.h>

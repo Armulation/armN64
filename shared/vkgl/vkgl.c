@@ -7,7 +7,6 @@
 // Names and shader lines are cut at their buffers, longer than any the renderer makes.
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 
-#include "gles.h"
 
 #include <dlfcn.h>
 #include <fenv.h>
@@ -17,6 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Where the core keeps compiled programs and pipelines ("" for nowhere): its gles.c's.
+const char* glesCacheDirectory(void);
 
 #include <glslang/Include/glslang_c_interface.h>
 #include <glslang/Public/resource_limits_c.h>
@@ -62,7 +64,7 @@ enum {
 	GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5, GL_UNPACK_ROW_LENGTH = 0x0CF2, GL_PACK_ROW_LENGTH = 0x0D02,
 };
 
-enum { SUBS = 3, UNITS = 12, SAMPLERS = 16, MEMBERS = 64, ATTRIBS = 8, UBO_BYTES = 4 << 20, STAGE_BYTES = 16 << 20, SETS = 4096 };
+enum { SUBS = 3, UNITS = 12, SAMPLERS = 16, MEMBERS = 64, ATTRIBS = 10, UBO_BYTES = 4 << 20, STAGE_BYTES = 16 << 20, SETS = 4096 };
 enum { LOCATION_ELEMENTS = 1024, SAMPLER_LOCATION = MEMBERS * LOCATION_ELEMENTS, SUBMIT_BARRIERS = 64, SET_CACHE = 2048 };
 // Images up to 256 KB share 2 MB allocations, in power-of-two pieces from 4 KB.
 enum { SLAB_MIN = 12, SLAB_MAX = 18, SLAB_BYTES = 2 << 20 };
@@ -88,7 +90,7 @@ enum { SLAB_MIN = 12, SLAB_MAX = 18, SLAB_BYTES = 2 << 20 };
 	X(vkCmdBindVertexBuffers) X(vkCmdDraw) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias)                         \
 	X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask)             \
 	X(vkCmdClearAttachments) X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage)      \
-	X(vkCmdBlitImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage)
+	X(vkCmdBlitImage) X(vkCmdResolveImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage)
 
 #define VKGL_DECLARE(name) static PFN_##name name;
 VKGL_GLOBAL(VKGL_DECLARE)
@@ -105,6 +107,7 @@ struct Img {
 	VkFormat format;
 	VkImageAspectFlags aspect;
 	int width, height;
+	int samples;  // more than 1: multisampled (a renderbuffer's)
 	VkImageLayout layout;
 	// Its memory a piece of 1 << piece bytes of slab - 1 at offset, or with slab 0 its own.
 	int slab, piece;
@@ -241,6 +244,7 @@ struct Sub {
 
 struct RenderPass {
 	VkFormat color, depth;
+	int samples;
 	VkRenderPass pass;
 };
 
@@ -457,16 +461,16 @@ static void imageDestroy(struct Img* img) {
 	}
 }
 
-static bool imageMake(struct Img* img, VkFormat format, int width, int height) {
+static bool imageMakeSamples(struct Img* img, VkFormat format, int width, int height, int samples) {
 	bool const depth = format == V.depthFormat;
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-	                          (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT);
+	                          (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : samples > 1 ? 0 : VK_IMAGE_USAGE_SAMPLED_BIT);
 	if (format == VK_FORMAT_R8G8B8A8_UNORM) {
 		usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 	}
 	VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, format,
 		                       { (uint32_t) (width > 0 ? width : 1), (uint32_t) (height > 0 ? height : 1), 1 }, 1, 1,
-		                       VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
+		                       (VkSampleCountFlagBits) (samples > 1 ? samples : 1), VK_IMAGE_TILING_OPTIMAL, usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
 		                       VK_IMAGE_LAYOUT_UNDEFINED };
 	if (vkCreateImage(V.device, &info, NULL, &img->image) != VK_SUCCESS) {
 		return false;
@@ -499,6 +503,7 @@ static bool imageMake(struct Img* img, VkFormat format, int width, int height) {
 		                           { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY },
 		                           { img->aspect, 0, 1, 0, 1 } };
 	img->format = format, img->width = width, img->height = height, img->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	img->samples = samples > 1 ? samples : 1;
 	if (vkCreateImageView(V.device, &view, NULL, &img->view) != VK_SUCCESS) {
 		img->view = VK_NULL_HANDLE;
 		imageDestroy(img);
@@ -506,6 +511,10 @@ static bool imageMake(struct Img* img, VkFormat format, int width, int height) {
 		return false;
 	}
 	return true;
+}
+
+static bool imageMake(struct Img* img, VkFormat format, int width, int height) {
+	return imageMakeSamples(img, format, width, height, 1);
 }
 
 // ---- Submission
@@ -919,7 +928,7 @@ static bool ownDevice(char* error, size_t errorSize) {
 	if (vkEnumerateInstanceVersion) {
 		vkEnumerateInstanceVersion(&version);
 	}
-	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "armN64", 1, "armN64", 1,
+	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, VKGL_NAME, 1, VKGL_NAME, 1,
 		                      version >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0 };
 	PFN_vkEnumerateInstanceExtensionProperties instanceExtensions = (PFN_vkEnumerateInstanceExtensionProperties) get(NULL, "vkEnumerateInstanceExtensionProperties");
 	const char* properties2 = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
@@ -1227,12 +1236,13 @@ bool vkglOrdered(void) {
 
 // ---- Render passes, framebuffers and samplers
 
-static VkRenderPass renderPass(VkFormat color, VkFormat depth) {
+static VkRenderPass renderPass(VkFormat color, VkFormat depth, int samples) {
 	for (int i = 0; i < V.passCount; ++i) {
-		if (V.passes[i].color == color && V.passes[i].depth == depth) {
+		if (V.passes[i].color == color && V.passes[i].depth == depth && V.passes[i].samples == samples) {
 			return V.passes[i].pass;
 		}
 	}
+	VkSampleCountFlagBits const count = (VkSampleCountFlagBits) samples;
 	if (V.passCount == 8) {
 		return VK_NULL_HANDLE;
 	}
@@ -1240,11 +1250,11 @@ static VkRenderPass renderPass(VkFormat color, VkFormat depth) {
 	VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_GENERAL }, depthRef = { color ? 1u : 0u, VK_IMAGE_LAYOUT_GENERAL };
 	uint32_t n = 0;
 	if (color) {
-		att[n++] = (VkAttachmentDescription) { 0, color, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+		att[n++] = (VkAttachmentDescription) { 0, color, count, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
 			                                   VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL };
 	}
 	if (depth) {
-		att[n++] = (VkAttachmentDescription) { 0, depth, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+		att[n++] = (VkAttachmentDescription) { 0, depth, count, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
 			                                   VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL };
 	}
 	// The color attachment is also the subpass's input (the image's own pixel), with a dependency on
@@ -1265,7 +1275,7 @@ static VkRenderPass renderPass(VkFormat color, VkFormat depth) {
 	if (vkCreateRenderPass(V.device, &info, NULL, &pass) != VK_SUCCESS) {
 		return VK_NULL_HANDLE;
 	}
-	V.passes[V.passCount++] = (struct RenderPass) { color, depth, pass };
+	V.passes[V.passCount++] = (struct RenderPass) { color, depth, samples, pass };
 	return pass;
 }
 
@@ -1322,7 +1332,8 @@ static bool passBegin(void) {
 		w = w < depth->width ? w : depth->width;
 		h = h < depth->height ? h : depth->height;
 	}
-	VkRenderPass pass = renderPass(color ? color->format : VK_FORMAT_UNDEFINED, depth ? depth->format : VK_FORMAT_UNDEFINED);
+	int const samples = color ? color->samples : depth->samples;
+	VkRenderPass pass = renderPass(color ? color->format : VK_FORMAT_UNDEFINED, depth ? depth->format : VK_FORMAT_UNDEFINED, samples > 1 ? samples : 1);
 	VkImageView const cv = color ? color->view : VK_NULL_HANDLE, dv = depth ? depth->view : VK_NULL_HANDLE;
 	VkFramebuffer fb = VK_NULL_HANDLE;
 	for (int i = 0; i < V.fbCount; ++i) {
@@ -1572,7 +1583,6 @@ static void gather(struct Prog* p, const char* source, char varyings[][48], int*
 		}
 		line = end ? end + 1 : NULL;
 	}
-	p->blockSize = (p->blockSize + 15) / 16 * 16;
 }
 
 static int varyingLocation(char varyings[][48], int count, const char* name) {
@@ -1827,6 +1837,8 @@ static bool linkProgram(struct Prog* p) {
 	int varyingCount = 0;
 	gather(p, vs, varyings, &varyingCount);
 	gather(p, fs, NULL, NULL);
+	// The stages' members follow each other in the block (std140 packs them), rounded at its end
+	p->blockSize = (p->blockSize + 15) / 16 * 16;
 	p->input = p->target = -1;
 	for (int i = 0; i < p->samplers; ++i) {
 		p->input = !strcmp(p->sampler[i], "uMemory") ? i : p->input;
@@ -1871,7 +1883,7 @@ static bool linkProgram(struct Prog* p) {
 			keepSpirv(path, vCode, vWords, fCode, fWords);
 		}
 	}
-	if (getenv("N64_VKGL_SHADERS") && (!vCode || !fCode)) {
+	if (getenv("VKGL_SHADERS") && (!vCode || !fCode)) {
 		fprintf(stderr, "vkgl: program failed:\n%s\n---\n%s\n---\n%s\n", vText ? vText : "", fText ? fText : "", p->log ? p->log : "");
 	}
 	free(vText);
@@ -1921,7 +1933,7 @@ struct PipeKey {
 	VkRenderPass pass;
 	uint32_t prog;
 	uint16_t mode, depthFunc, blendSrc[2], blendDst[2], blendEq[2], stencilFunc, stencilFail, stencilZfail, stencilZpass;
-	uint8_t blend, colorMask, depthTest, depthWrite, stencilTest, offset, hasColor, pad;
+	uint8_t blend, colorMask, depthTest, depthWrite, stencilTest, offset, hasColor, samples;
 	uint8_t format[ATTRIBS];
 	uint16_t stride[ATTRIBS];
 };
@@ -1967,8 +1979,18 @@ static VkStencilOp stencilOp(GLenum op) {
 	return VK_STENCIL_OP_KEEP;
 }
 
-static const VkFormat attribFormats[6] = { VK_FORMAT_UNDEFINED, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT,
-	                                       VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32_UINT };
+static const VkFormat attribFormats[10] = { VK_FORMAT_UNDEFINED, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT,
+	                                        VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R16G16_SINT,
+	                                        VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16_UINT, VK_FORMAT_R32G32B32A32_UINT };
+
+// An attribute's format (attribFormats' index): floats by size, the integer kinds there are.
+static uint8_t attribFormat(const struct Attrib* a) {
+	if (!a->integer) return (uint8_t) (a->size >= 1 && a->size <= 4 ? a->size : 4);
+	if (a->type == 0x1402 && a->size == 2) return 6;
+	if (a->type == 0x1403) return a->size == 4 ? 7 : 8;
+	if (a->type == GL_UNSIGNED_INT && a->size == 4) return 9;
+	return 5;
+}
 
 static uint32_t keyHash(const struct PipeKey* k) {
 	const uint8_t* b = (const uint8_t*) k;
@@ -2018,7 +2040,8 @@ static VkPipeline pipeline(const struct PipeKey* k, struct Prog* p) {
 	VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL };
 	VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0, VK_FALSE, VK_FALSE,
 		                                          VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, k->offset, 0, 0, 0, 1.0f };
-	VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT, VK_FALSE, 0, NULL, VK_FALSE, VK_FALSE };
+	VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, (VkSampleCountFlagBits) (k->samples > 1 ? k->samples : 1),
+		                                        VK_FALSE, 0, NULL, VK_FALSE, VK_FALSE };
 	VkStencilOpState so = { stencilOp(k->stencilFail), stencilOp(k->stencilZpass), stencilOp(k->stencilZfail), compareOp(k->stencilFunc), 0xFF, 0xFF, 0 };
 	VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, NULL, 0, k->depthTest, k->depthWrite,
 		                                         compareOp(k->depthFunc), VK_FALSE, k->stencilTest, so, so, 0, 1 };
@@ -2177,6 +2200,8 @@ static void glDrawArrays_(GLenum mode, GLint first, GLsizei count) {
 	memset(&k, 0, sizeof(k));
 	k.pass = V.pass, k.prog = (uint32_t) V.st.program, k.mode = (uint16_t) mode;
 	k.hasColor = hasColor;
+	struct Img* const target = hasColor ? fboColor(f) : fboDepth(f);
+	k.samples = (uint8_t) target->samples;
 	k.blend = hasColor && V.st.blend;
 	if (k.blend) {
 		for (int i = 0; i < 2; ++i) {
@@ -2206,7 +2231,7 @@ static void glDrawArrays_(GLenum mode, GLint first, GLsizei count) {
 		if (!b || !b->buffer) {
 			continue;
 		}
-		k.format[i] = a->integer ? 5 : (uint8_t) (a->size >= 1 && a->size <= 4 ? a->size : 4);
+		k.format[i] = attribFormat(a);
 		k.stride[i] = (uint16_t) (a->stride ? a->stride : (a->integer ? 4 : 4 * a->size));
 		buffers[i] = b->buffer;
 		offsets[i] = (VkDeviceSize) a->offset;
@@ -2517,8 +2542,27 @@ static void glRenderbufferStorage_(GLenum target, GLenum internal, GLsizei w, GL
 }
 
 static void glRenderbufferStorageMultisample_(GLenum target, GLsizei samples, GLenum internal, GLsizei w, GLsizei h) {
-	(void) samples;
-	glRenderbufferStorage_(target, internal, w, h);
+	(void) target;
+	GLuint const r = V.st.renderbuffer;
+	if (!r || r >= (GLuint) V.rbCount || !V.rb[r].used) {
+		return;
+	}
+	struct Img* img = &V.rb[r].img;
+	VkFormat const f = internal == 0x88F0 ? V.depthFormat : VK_FORMAT_R8G8B8A8_UNORM;
+	// The most samples the device has for both colour and depth, up to those asked for
+	VkSampleCountFlags const can = V.limits.framebufferColorSampleCounts & V.limits.framebufferDepthSampleCounts;
+	int n = 1;
+	while (n * 2 <= samples && (can & (VkSampleCountFlags) (n * 2))) {
+		n *= 2;
+	}
+	if (img->image && img->format == f && img->width == w && img->height == h && img->samples == n) {
+		return;
+	}
+	passEnd();
+	imageFree(img);
+	if (imageMakeSamples(img, f, w, h, n)) {
+		imageReady(img);
+	}
 }
 
 static void glGenFramebuffers_(GLsizei n, GLuint* out) {
@@ -3022,8 +3066,8 @@ static void glColorMask_(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
 }
 
 static const unsigned char* glGetString_(GLenum name) {
-	const char* s = name == GL_RENDERER ? V.renderer : name == GL_VERSION ? "OpenGL ES 3.1 (armN64 on Vulkan)"
-	              : name == GL_VENDOR ? "armN64"
+	const char* s = name == GL_RENDERER ? V.renderer : name == GL_VERSION ? "OpenGL ES 3.1 (" VKGL_NAME " on Vulkan)"
+	              : name == GL_VENDOR ? VKGL_NAME
 	              : name == GL_SHADING_LANGUAGE_VERSION ? "OpenGL ES GLSL ES 3.10"
 	              : name == GL_EXTENSIONS               ? "GL_NV_texture_barrier"
 	                                                    : "";
@@ -3114,7 +3158,16 @@ static void glBlitFramebuffer_(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint
 	if (mask & GL_COLOR_BUFFER_BIT) {
 		struct Img* src = fboColor(r);
 		struct Img* dst = fboColor(d);
-		if (src && dst) {
+		if (src && dst && src->samples > 1 && dst->samples <= 1) {
+			// A multisampled image resolved (GL's blit of one; the same size both sides)
+			VkCommandBuffer cb = transfer();
+			touch(src), touch(dst);
+			layoutTo(cb, src, VK_IMAGE_LAYOUT_GENERAL);
+			layoutTo(cb, dst, VK_IMAGE_LAYOUT_GENERAL);
+			VkImageResolve resolve = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { sx0, sy0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { dx0, dy0, 0 },
+				                       { (uint32_t) (sx1 - sx0), (uint32_t) (sy1 - sy0), 1 } };
+			vkCmdResolveImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &resolve);
+		} else if (src && dst) {
 			VkCommandBuffer cb = transfer();
 			touch(src), touch(dst);
 			layoutTo(cb, src, VK_IMAGE_LAYOUT_GENERAL);

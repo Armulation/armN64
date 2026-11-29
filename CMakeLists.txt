@@ -52,18 +52,20 @@ endforeach()
 target_include_directories(n64 PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/generated)
 find_package(Threads REQUIRED)
 # What the core shares with Armulators, copied into shared/ (tools/check-shared.sh compares): the
-# code generators, the libretro core's helpers and the Pak manager's font.
+# code generators, the libretro core's helpers, the Pak manager's font and the GL done with Vulkan.
 target_include_directories(n64 PRIVATE shared/emit)
 target_link_libraries(n64 m Threads::Threads ${CMAKE_DL_LIBS})
-# Vulkan: the GL renderer's GL done with Vulkan (src/vkgl.c), its shaders compiled by glslang, built
-# in from ARMN64_GLSLANG_DIR.
+# Vulkan: the GL renderer's GL done with Vulkan (Armulators' vkgl, in shared/vkgl), its shaders
+# compiled by glslang, built in from ARMN64_GLSLANG_DIR.
 option(ARMN64_VULKAN "Build the Vulkan renderer" ON)
 set(ARMN64_GLSLANG_DIR "${CMAKE_SOURCE_DIR}/deps/glslang" CACHE PATH "glslang's source")
 if(ARMN64_VULKAN AND EXISTS ${ARMN64_GLSLANG_DIR}/glslang/MachineIndependent/ShaderLang.cpp)
 	enable_language(CXX)
-	include(cmake/glslang.cmake)
-	target_sources(n64 PRIVATE src/vkgl.c)
-	target_include_directories(n64 PUBLIC deps/vulkan/include)
+	set(GLSLANG_DIR ${ARMN64_GLSLANG_DIR})
+	include(shared/vkgl/glslang.cmake)
+	target_sources(n64 PRIVATE shared/vkgl/vkgl.c)
+	set_source_files_properties(shared/vkgl/vkgl.c PROPERTIES COMPILE_DEFINITIONS VKGL_NAME="armN64")
+	target_include_directories(n64 PUBLIC shared/vkgl deps/vulkan/include)
 	target_compile_definitions(n64 PUBLIC ARMN64_VULKAN)
 	target_link_libraries(n64 glslang)
 	set(ARMN64_LINKER_LANGUAGE CXX)
