@@ -14,6 +14,8 @@ libretro/libretro.h libretro/libretro.h
 libretro/link.T libretro/link.T
 libretro/options.c libretro/options.c
 libretro/options.h libretro/options.h
+libretro/stick.c libretro/stick.c
+libretro/stick.h libretro/stick.h
 emit/a64/emit.h emit/a64/emit.h
 emit/x64/emit.h emit/x64/emit.h
 vkgl/vkgl.c vkgl/vkgl.c

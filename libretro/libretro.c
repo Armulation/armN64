@@ -18,6 +18,7 @@
 #include "options.h"
 #include "games.h"
 #include "paks.h"
+#include "stick.h"
 #include "vkpresent.h"
 
 #include <dirent.h>
@@ -215,6 +216,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "armn64_stick_sensitivity", "Stick Sensitivity", NULL,
 	  "Scales the stick, for sticks that reach further or less far than the N64's. Above 1x reaches the full tilt sooner.",
 	  NULL, "input", { { "50", "0.5x" }, { "60", "0.6x" }, { "70", "0.7x" }, { "80", "0.8x" }, { "90", "0.9x" }, { "100", "1.0x" }, { "110", "1.1x" }, { "120", "1.2x" }, { "130", "1.3x" }, { "140", "1.4x" }, { "150", "1.5x" }, { "160", "1.6x" }, { "170", "1.7x" }, { "180", "1.8x" }, { "190", "1.9x" }, { "200", "2.0x" }, { NULL, NULL } }, "100" },
+	{ "armn64_stick_calibration", "Stick Calibration", NULL,
+	  "Learns how far each controller's stick really reaches all the way round and evens it out to a full circle, under the Octagonal Stick Gate when that's on. Roll the stick slowly around its edge once.",
+	  NULL, "input", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
+	{ "armn64_stick_calibration_reset", "Reset Stick Calibration", NULL,
+	  "Forgets what Stick Calibration learned, for another controller, and goes back to Off.",
+	  NULL, "input", { { "no", "Off" }, { "reset", "Reset" }, { NULL, NULL } }, "no" },
 	{ "armn64_face_c", "C Buttons on Face Buttons", NULL,
 	  "Holding R2, the face buttons press the C buttons in their places. Not with the stick swaps that use R2 or with Dual Controllers.",
 	  NULL, "input", { { "disabled", "Off" }, { "enabled", "R2 + Face Buttons" }, { NULL, NULL } }, "enabled" },
@@ -1386,6 +1393,15 @@ bool retro_load_game(const struct retro_game_info* info) {
 	environment(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, machine->skip.automatic ? &bufferStatus : NULL);
 	bool achievements = true;
 	environment(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, &achievements);
+	// What Stick Calibration learned, in system/armN64/sticks.txt.
+	const char* system = NULL;
+	char sticks[4096];
+	if (environment(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) && system) {
+		snprintf(sticks, sizeof(sticks), "%s/armN64", system);
+		mkdir(sticks, 0755);
+		snprintf(sticks, sizeof(sticks), "%s/armN64/sticks.txt", system);
+		stickCalibrationLoad(sticks);
+	}
 	return true;
 }
 
@@ -1394,6 +1410,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 }
 
 void retro_unload_game(void) {
+	stickCalibrationSave(true);
 	stateSize = 0;
 	if (machine) {
 		paksSync(machine);
@@ -1554,6 +1571,15 @@ static bool pressed(unsigned port, unsigned id) {
 
 enum { HAND_BOTH, HAND_LEFT, HAND_RIGHT };
 
+// A stick from the frontend, evened out by Stick Calibration when it's on.
+static void readStick(unsigned port, unsigned index, int* x, int* y) {
+	*x = inputState(port, RETRO_DEVICE_ANALOG, index, RETRO_DEVICE_ID_ANALOG_X);
+	*y = inputState(port, RETRO_DEVICE_ANALOG, index, RETRO_DEVICE_ID_ANALOG_Y);
+	if (optionIs(environment, "armn64_stick_calibration", "enabled")) {
+		stickCalibrate(port, index, x, y);
+	}
+}
+
 // A controller as the PIF reads it from a frontend port: the buttons in the top half, then the
 // stick's X and Y. With Dual Controllers, the left or right hand's half of player 1's.
 static uint32_t readController(unsigned port, int hand) {
@@ -1576,7 +1602,9 @@ static uint32_t readController(unsigned port, int hand) {
 		// The right hand's controller: the right stick, R2 as Z, R1, and A and X as A and B.
 		state |= (PRESSED(RETRO_DEVICE_ID_JOYPAD_A) ? 1u << 31 : 0) | (PRESSED(RETRO_DEVICE_ID_JOYPAD_X) ? 1u << 30 : 0) |
 		         (PRESSED(RETRO_DEVICE_ID_JOYPAD_R2) ? 1u << 29 : 0) | (PRESSED(RETRO_DEVICE_ID_JOYPAD_R) ? 1u << 20 : 0);
-		stick(AXIS(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X), AXIS(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y), gate, &x, &y);
+		int rx, ry;
+		readStick(port, RETRO_DEVICE_INDEX_ANALOG_RIGHT, &rx, &ry);
+		stick(rx, ry, gate, &x, &y);
 		return state | (uint32_t) (uint8_t) x << 8 | (uint8_t) -y;
 	}
 	state |= (PRESSED(RETRO_DEVICE_ID_JOYPAD_B) ? 1u << 31 : 0) | (PRESSED(RETRO_DEVICE_ID_JOYPAD_Y) ? 1u << 30 : 0) | (PRESSED(z) ? 1u << 29 : 0) |
@@ -1605,9 +1633,12 @@ static uint32_t readController(unsigned port, int hand) {
 	// way, the stick as the D-pad pushed past halfway.
 	bool const up = PRESSED(RETRO_DEVICE_ID_JOYPAD_UP), down = PRESSED(RETRO_DEVICE_ID_JOYPAD_DOWN);
 	bool const left = PRESSED(RETRO_DEVICE_ID_JOYPAD_LEFT), right = PRESSED(RETRO_DEVICE_ID_JOYPAD_RIGHT);
-	int lx = AXIS(mainStick, RETRO_DEVICE_ID_ANALOG_X), ly = AXIS(mainStick, RETRO_DEVICE_ID_ANALOG_Y);
+	int lx, ly;
+	readStick(port, mainStick, &lx, &ly);
 	if (bothSticks) {
-		lx += AXIS(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X), ly += AXIS(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
+		int rx, ry;
+		readStick(port, RETRO_DEVICE_INDEX_ANALOG_RIGHT, &rx, &ry);
+		lx += rx, ly += ry;
 		lx = lx < -32768 ? -32768 : lx > 32767 ? 32767 : lx;
 		ly = ly < -32768 ? -32768 : ly > 32767 ? 32767 : ly;
 	}
@@ -1803,6 +1834,18 @@ static bool settingsChanged(void) {
 // that ran (states load across accuracies and renderers), so the game goes on where it was. The
 // Expansion Pak waits for a Restart.
 static void applyOptions(void) {
+	// Reset Stick Calibration acts as it's set, then goes back to Off (or, where the frontend can't do
+	// that, acts again only after being set to Off).
+	static bool resetSet;
+	bool const reset = optionIs(environment, "armn64_stick_calibration_reset", "reset");
+	if (reset && !resetSet) {
+		struct retro_variable no = { "armn64_stick_calibration_reset", "no" };
+		environment(RETRO_ENVIRONMENT_SET_VARIABLE, &no);
+		optionsForget();
+		stickCalibrationReset();
+		notify("Stick calibration reset: roll the stick slowly around its edge once");
+	}
+	resetSet = reset;
 	const char* expansion = expansionSetting();
 	if (!expansionTold && strcmp(madeExpansion, expansion)) {
 		notify("Expansion Pak: takes effect when the game restarts");
@@ -1919,6 +1962,7 @@ void retro_run(void) {
 		}
 	}
 	readPorts();
+	stickCalibrationSave(false);
 	if (cheatCart && machine->cheat.flash) {
 		unsigned const button = optionIs(environment, "armn64_cheat_button", "l3") ? RETRO_DEVICE_ID_JOYPAD_L3
 		                        : optionIs(environment, "armn64_cheat_button", "disabled")   ? UINT_MAX

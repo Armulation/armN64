@@ -79,6 +79,8 @@ effect while the game runs, the Expansion Pak's when the game restarts.
 | Input | Octagonal Stick Gate | Off, On |
 | | Stick Deadzone | Off, 5% to 30% |
 | | Stick Sensitivity | 1.0x, 0.5x to 2.0x |
+| | Stick Calibration | Off, On |
+| | Reset Stick Calibration | Off, Reset |
 | | C Buttons on Face Buttons | R2 + Face Buttons, Off |
 | | Control Swap | Off, D-Pad / Left Stick, Both Sticks, Left / Right Stick |
 | | Control Swap Hotkeys | Start + D-Pad / R3, L3 + R3; Select + D-Pad / R3, L3 + R3; Off |
@@ -133,6 +135,10 @@ effect while the game runs, the Expansion Pak's when the game restarts.
 
 ### Input
 
+- **Stick Calibration.** Learns how far each controller's stick really reaches all the way round
+  and evens it out to a full circle, so a stick that falls short on the diagonals still reaches the
+  N64's full tilt (and the gate's corners with Octagonal Stick Gate). Roll the stick slowly around
+  its edge once. It's kept in `system/armN64/sticks.txt`; Reset Stick Calibration starts it over.
 - **C Buttons on Face Buttons.** On by default. With R2 held, the face buttons press the C buttons
   in the same places (top C-Up, left C-Left, bottom C-Down, right C-Right) instead of A and B. Not
   with Left / Right Stick, Both Sticks or Dual Controllers, which use R2.
