@@ -55,19 +55,24 @@ find_package(Threads REQUIRED)
 # code generators, the libretro core's helpers, the Pak manager's font and the GL done with Vulkan.
 target_include_directories(n64 PRIVATE shared/emit)
 target_link_libraries(n64 m Threads::Threads ${CMAKE_DL_LIBS})
-# Vulkan: the GL renderer's GL done with Vulkan (Armulators' vkgl, in shared/vkgl), its shaders
-# compiled by glslang, built in from ARMN64_GLSLANG_DIR.
+# The Vulkan renderer runs the GL renderer's GL calls on Vulkan through Armulators' vkgl (in shared/vkgl).
+# Vulkan's headers and glslang, which compiles its shaders, come from Armulators
+# (armulators/cmake/vulkan.cmake). Get the submodule with git submodule update --init, or build a core
+# without the renderer with -DARMN64_VULKAN=OFF.
 option(ARMN64_VULKAN "Build the Vulkan renderer" ON)
-set(ARMN64_GLSLANG_DIR "${CMAKE_SOURCE_DIR}/deps/glslang" CACHE PATH "glslang's source")
-if(ARMN64_VULKAN AND EXISTS ${ARMN64_GLSLANG_DIR}/glslang/MachineIndependent/ShaderLang.cpp)
+if(ARMN64_VULKAN)
+	if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/armulators/cmake/vulkan.cmake)
+		message(FATAL_ERROR "The Vulkan renderer takes Vulkan's headers and glslang from the armulators "
+			"submodule: git submodule update --init, or -DARMN64_VULKAN=OFF")
+	endif()
 	enable_language(CXX)
-	set(GLSLANG_DIR ${ARMN64_GLSLANG_DIR})
-	include(shared/vkgl/glslang.cmake)
+	include(armulators/cmake/vulkan.cmake)
+	armulators_glslang()
 	target_sources(n64 PRIVATE shared/vkgl/vkgl.c)
 	set_source_files_properties(shared/vkgl/vkgl.c PROPERTIES COMPILE_DEFINITIONS VKGL_NAME="armN64")
-	target_include_directories(n64 PUBLIC shared/vkgl deps/vulkan/include)
+	target_include_directories(n64 PUBLIC shared/vkgl)
 	target_compile_definitions(n64 PUBLIC ARMN64_VULKAN)
-	target_link_libraries(n64 glslang)
+	target_link_libraries(n64 armulators-vulkan armulators-glslang)
 	set(ARMN64_LINKER_LANGUAGE CXX)
 else()
 	set(ARMN64_LINKER_LANGUAGE C)
@@ -106,7 +111,7 @@ if(ARMN64_APP)
 	add_subdirectory(armulators)
 	set(APP_VULKAN_ARGS)
 	if(ARMN64_LINKER_LANGUAGE STREQUAL "CXX")
-		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/vulkan/include)
+		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/armulators/deps/vulkan/include)
 	endif()
 	armulators_app(armn64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c libretro/vkpresent.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB} ${APP_VULKAN_ARGS})

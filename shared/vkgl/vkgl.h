@@ -14,7 +14,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
+#endif
 #include <vulkan/vulkan.h>
 
 // The frontend's device (RetroArch's Vulkan interface), with what it asks of a core: its queue taken

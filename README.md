@@ -173,8 +173,12 @@ delete, export, import and format the paks' notes; B closes it.
 
 ## Building
 
+    git submodule update --init
     cmake -S . -B build -G Ninja
     ninja -C build armn64_libretro
+
+The Vulkan renderer takes Vulkan's headers and glslang from the `armulators` submodule; without it,
+`-DARMN64_VULKAN=OFF` builds the core with the GL and CPU renderers only.
 
 This makes `armn64_libretro.so`; `libretro/armn64_libretro.info` goes in RetroArch's info directory.
 The recompilers have backends for x86-64 and AArch64; other CPUs run the interpreters. Each release
@@ -299,11 +303,12 @@ Code taken from other projects, each under its own license (see License):
 - **ares**, as forked by Nekokabu (ares team, Near et al, ISC): the RDP's command times
   (`src/rdp_timing.h`) and the model around them.
 - **Inter** (The Inter Project Authors, OFL-1.1): the Controller Pak Manager's font, in `shared/`.
-- **glslang** (Khronos Group and contributors, BSD-3-Clause and others, `deps/glslang/LICENSE.txt`):
-  compiles the Vulkan renderer's shaders, the parts the build uses of 16.5.0 in `deps/glslang/`.
-  Its two Apache-2.0 SPIR-V headers are replaced by armN64's own `hex_float.h`.
-- **Vulkan headers** (Khronos Group, Apache-2.0 OR MIT), in `deps/vulkan/`, and RetroArch's
-  `libretro_vulkan.h` (MIT).
+- **glslang** (Khronos Group and contributors, BSD-3-Clause and others,
+  `armulators/deps/glslang/LICENSE.txt`): compiles the Vulkan renderer's shaders, the parts the build
+  uses of 16.5.0, from the `armulators` submodule. Its two Apache-2.0 SPIR-V headers are replaced by
+  armN64's own `hex_float.h`.
+- **Vulkan headers** (Khronos Group, Apache-2.0 OR MIT), in `armulators/deps/vulkan/`, and
+  RetroArch's `libretro_vulkan.h` (MIT), in `armulators/libretro/vulkan/`.
 
 Read for how the hardware behaves, without code taken: **Angrylion's RDP**, the **cxd4** RSP and
 **n64brew**; the cheat cartridges' logic chip from **RWeick's and Jhynjhiruu's LZ9FC17
