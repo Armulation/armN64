@@ -1299,6 +1299,14 @@ void* rspCompile(struct N64* n, const uint8_t* ops, uint32_t count, uint32_t sta
 		xMovRR(e, 8, RDX, R14);
 		callC(e, rspDmaWaitSkip);
 	}
+	if (plainTiming) {
+		// The whole block, or none of it: the interpreter runs to the limit when its last instruction
+		// would start past it (rspRunTo).
+		loadTiming(e);
+		xLea(e, 8, RAX, M(R13, (int32_t) plainBefore(ops, count)));
+		xAluRR(e, X_CMP, 8, R(RAX), R14);
+		xJcc(e, CC_AE, j->leave);
+	}
 	bool delay = false;
 	uint32_t prev = 0;
 	for (uint32_t k = 0; k < count; ++k) {
@@ -1329,7 +1337,8 @@ void* rspCompile(struct N64* n, const uint8_t* ops, uint32_t count, uint32_t sta
 			j->exits[j->exitCount - 1].last = true;
 			j->exits[j->exitCount - 1].pcsStored = pcsStored;
 		} else if (!plainTiming) {
-			// lle stops at the instruction that reaches the limit; mle and hle at the block's end.
+			// lle stops at the instruction that reaches the limit; mle and hle run the whole block,
+			// which the entry's check (plainBefore) lets in.
 			xAluRR(e, X_CMP, 8, R(R13), R14);
 			exitAt(j, xJcc(e, CC_AE, NULL), op, pc, kind, delay);
 			j->exits[j->exitCount - 1].pcsStored = pcsStored;
@@ -1364,10 +1373,14 @@ void* rspCompile(struct N64* n, const uint8_t* ops, uint32_t count, uint32_t sta
 				xStoreI(e, 4, RSP_AT(nextPc), (x->pc + 8) & 0xFFC);
 			}
 		}
-		xStoreI(e, 4, RSP_AT(lastOp), x->op);
-		xStoreI(e, 2, RSP_AT(lastDesc), rspTimingDesc(x->op));
-		xStoreI(e, 4, RSP_AT(lastPc), x->pc);
-		xStoreI(e, 1, RSP_AT(inDelay), x->kind == BRANCH);
+		// What the pairing of the next instruction goes by, as rspTimingStep keeps it (not with plain
+		// timing).
+		if (!plainTiming) {
+			xStoreI(e, 4, RSP_AT(lastOp), x->op);
+			xStoreI(e, 2, RSP_AT(lastDesc), rspTimingDesc(x->op));
+			xStoreI(e, 4, RSP_AT(lastPc), x->pc);
+			xStoreI(e, 1, RSP_AT(inDelay), x->kind == BRANCH);
+		}
 		storeTiming(e);
 		if (x->last && !x->halt && x->kind == PLAIN) {
 			chain(j);

@@ -282,7 +282,16 @@ void rspRunTo(struct N64* n, uint64_t until) {
 		// Compiled code from the start of a block, and not from a delay slot.
 		void* code;
 		if (n->useRspJit && n->rsp.nextPc == ((n->sp.pc + 4) & 0xFFC) && (code = rspJitLookup(n, n->sp.pc & 0xFFC))) {
+			uint32_t const pc = n->sp.pc;
+			uint64_t const clock = n->rsp.clock;
 			n->rspEnter(n, code, until);
+			// A block that ran nothing (rspPlainTiming, its last instruction past until): to there one
+			// instruction at a time, as the interpreter stops.
+			if (n->sp.pc == pc && n->rsp.clock == clock) {
+				while (n->rsp.clock < until && !(n->sp.status & 1)) {
+					rspStep(n);
+				}
+			}
 		} else {
 			rspStep(n);
 		}

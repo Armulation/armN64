@@ -649,6 +649,15 @@ void rspTimingStep(struct N64*, uint32_t op, uint32_t pc);
 uint16_t rspTimingDesc(uint32_t op);
 bool rspPairable(uint32_t first, uint32_t firstPc, uint32_t op);
 bool rspIsBranch(uint32_t op);
+// rspPlainTiming: the RSP cycles of a block's instructions (big-endian words) before its last one.
+static inline uint32_t plainBefore(const uint8_t* ops, uint32_t count) {
+	uint32_t cycles = 0;
+	for (uint32_t k = 0; k + 1 < count; ++k) {
+		uint32_t const op = (uint32_t) ops[k * 4] << 24 | (uint32_t) ops[k * 4 + 1] << 16 | (uint32_t) ops[k * 4 + 2] << 8 | ops[k * 4 + 3];
+		cycles += 1 + rspIsBranch(op);
+	}
+	return cycles;
+}
 int rspTimingRegs(uint32_t op, int* scalar, int* vector, int* nv, int* written, int* latency, int* nw);
 void rspCop2(struct N64*, uint32_t op);
 // rsp_vu.c

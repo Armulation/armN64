@@ -1214,6 +1214,14 @@ void* rspCompile(struct N64* n, const uint8_t* ops, uint32_t count, uint32_t sta
 		aMovX(e, 2, LIMIT);
 		callC(e, rspDmaWaitSkip);
 	}
+	if (plainTiming) {
+		// The whole block, or none of it: the interpreter runs to the limit when its last instruction
+		// would start past it (rspRunTo).
+		loadTiming(e);
+		aDpImm(e, A_ADD_IMM | W64, 0, CLOCK, plainBefore(ops, count));
+		aDp(e, A_SUBS | W64, ZR, 0, LIMIT, S_LSL, 0);
+		aBcond(e, C_HS, j->leave);
+	}
 	bool delay = false;
 	uint32_t prev = 0;
 	for (uint32_t k = 0; k < count; ++k) {
@@ -1241,7 +1249,8 @@ void* rspCompile(struct N64* n, const uint8_t* ops, uint32_t count, uint32_t sta
 			j->exits[j->exitCount - 1].last = true;
 			j->exits[j->exitCount - 1].pcsStored = pcsStored;
 		} else if (!plainTiming) {
-			// lle stops at the instruction that reaches the limit; mle and hle at the block's end.
+			// lle stops at the instruction that reaches the limit; mle and hle run the whole block,
+			// which the entry's check (plainBefore) lets in.
 			aDp(e, A_SUBS | W64, ZR, CLOCK, LIMIT, S_LSL, 0);
 			exitAt(j, aBcond(e, C_HS, NULL), op, pc, kind, delay);
 			j->exits[j->exitCount - 1].pcsStored = pcsStored;
@@ -1278,14 +1287,18 @@ void* rspCompile(struct N64* n, const uint8_t* ops, uint32_t count, uint32_t sta
 				aStr(e, 0, RSP, RSP_OFF(nextPc));
 			}
 		}
-		aMovImm(e, 0, x->op);
-		aStr(e, 0, RSP, RSP_OFF(lastOp));
-		aMovImm(e, 0, rspTimingDesc(x->op));
-		aStrh(e, 0, RSP, RSP_OFF(lastDesc));
-		aMovImm(e, 0, x->pc);
-		aStr(e, 0, RSP, RSP_OFF(lastPc));
-		aMovImm(e, 0, x->kind == BRANCH);
-		aStrb(e, 0, RSP, RSP_OFF(inDelay));
+		// What the pairing of the next instruction goes by, as rspTimingStep keeps it (not with plain
+		// timing).
+		if (!plainTiming) {
+			aMovImm(e, 0, x->op);
+			aStr(e, 0, RSP, RSP_OFF(lastOp));
+			aMovImm(e, 0, rspTimingDesc(x->op));
+			aStrh(e, 0, RSP, RSP_OFF(lastDesc));
+			aMovImm(e, 0, x->pc);
+			aStr(e, 0, RSP, RSP_OFF(lastPc));
+			aMovImm(e, 0, x->kind == BRANCH);
+			aStrb(e, 0, RSP, RSP_OFF(inDelay));
+		}
 		storeTiming(e);
 		if (x->last && !x->halt && x->kind == PLAIN) {
 			chain(j);
