@@ -29,6 +29,27 @@ static uint32_t rowCost(struct CPU* c, uint32_t paddr) {
 	return ROW_MISS;
 }
 
+// An uncached read waits its turn while the VI fetches lines from the same 1 MB bank of RDRAM:
+// 4 cycles more there in the picture's lines, none in another bank (nemu64-test's uncached loads with
+// the VI on; n64emu's VI bank latency).
+enum { VI_BANK_WAIT = 4 };
+
+static uint32_t viBankWait(const struct N64* n, uint32_t paddr) {
+	uint32_t const* vi = n->vi.reg;
+	if ((vi[0] & 3) < 2 || !n->fieldCycles) {
+		return 0;
+	}
+	uint32_t const lines = (vi[6] & 0x3FF) + 1, start = (vi[10] >> 16) & 0x3FF, end = vi[10] & 0x3FF;
+	uint64_t const into = n->cycles - (n->nextVi - n->fieldCycles);
+	uint32_t const line = (uint32_t) (into * lines / n->fieldCycles % lines);
+	if (line < start || line >= end) {
+		return 0;
+	}
+	uint32_t const row = (((line - start) >> 1) * (vi[13] & 0xFFF) + ((vi[13] >> 16) & 0xFFF)) >> 10;
+	uint32_t const fetch = (vi[1] & 0xFFFFFF) + row * (vi[2] & 0xFFF) * ((vi[0] & 3) == 3 ? 4 : 2);
+	return ((fetch ^ paddr) & 0x700000) ? 0 : VI_BANK_WAIT;
+}
+
 static void readTiming(struct N64* n, uint32_t paddr, int size) {
 	struct CPU* c = &n->cpu;
 	uint64_t const now = n->cycles + c->stall;
@@ -36,7 +57,7 @@ static void readTiming(struct N64* n, uint32_t paddr, int size) {
 		c->stall += (uint32_t) (c->writesDone - now);
 	}
 	if (paddr < RDRAM_SIZE) {
-		c->stall += RDRAM_READ + (size == 8 ? 3 : 0) + rowCost(c, paddr);
+		c->stall += RDRAM_READ + (size == 8 ? 3 : 0) + rowCost(c, paddr) + viBankWait(n, paddr);
 	} else if (paddr < 0x04000000) {
 		c->stall += RDRAM_READ + (size == 8);
 	} else if (paddr < 0x04040000) {
@@ -292,6 +313,8 @@ static void cacheOp(struct N64* n, uint32_t op, uint64_t vaddr) {
 		break;
 	case 0x05:
 		c->cop0[CP0_TAGLO] = (c->dcachePtag[di] >> 12) << 8 | (dvalid ? 0xC0 : 0);
+		// Six cycles in all, the tag read holding the pipeline (nemu64-test's register dependency).
+		c->stall += 5;
 		break;
 	case 0x09: {
 		uint32_t const tl = (uint32_t) c->cop0[CP0_TAGLO];
