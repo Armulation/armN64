@@ -1269,7 +1269,12 @@ static bool emitInline(struct Jit* j, uint32_t op, uint64_t pc, enum Kind* kind)
 	case 0x2F: {
 		// CACHE on the D-cache (and the secondary cache, which isn't there) at an aligned kseg0
 		// address, through cacheOp; I-cache ones, others and a write-back over code leave the block
-		// through the interpreter.
+		// through the interpreter. So does one starting an I-cache line, which fetches its line
+		// before it writes a D-cache line back, as the interpreter (and x64) has it: the two open
+		// RDRAM rows in that order.
+		if (!j->fast && j->slow->lineStart) {
+			return false;
+		}
 		if (((op >> 16) & 3) == 0 && !j->fast) {
 			return false;
 		}
@@ -1563,8 +1568,12 @@ static void emitHelper(struct Jit* j, uint32_t op, uint64_t pc, uint32_t paddr, 
 	loadN(e, LIMIT, N64_OFF(jitLimit), 8);
 	aDp(e, A_SUB | W64, LEFT, LIMIT, 1, S_LSL, 0);
 	aCbnz(e, 0, j->leave);
-	aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
-	aBcond(e, C_LE, j->leave);
+	// Out at the limit too, where the CPU checks it: the fast one at the block's end only, so the
+	// cycle it sees an event at is the same whatever instructions each recompiler does in C.
+	if (!j->fast || last) {
+		aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
+		aBcond(e, C_LE, j->leave);
+	}
 	if (nextStall) {
 		// An uncached load (its mark cleared) leaves no load cycle for the next instruction, which
 		// counts one.

@@ -1345,8 +1345,12 @@ static void emitHelper(struct Jit* j, uint32_t op, uint64_t pc, uint32_t paddr, 
 	xLoad(e, 8, R14, N64_AT(jitLimit));
 	xTest(e, 1, R(RAX), RAX);
 	xJcc(e, CC_NE, j->leave);
-	xAluRR(e, X_CMP, 8, R(R13), R14);
-	xJcc(e, CC_AE, j->leave);
+	// Out at the limit too, where the CPU checks it: the fast one at the block's end only, so the
+	// cycle it sees an event at is the same whatever instructions each recompiler does in C.
+	if (!j->fast || last) {
+		xAluRR(e, X_CMP, 8, R(R13), R14);
+		xJcc(e, CC_AE, j->leave);
+	}
 	if (nextStall) {
 		// An uncached load (its mark cleared) leaves no load cycle for the next instruction, which
 		// counts one.
