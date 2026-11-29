@@ -69,7 +69,8 @@ static void place(uint8_t* machine, size_t offset, const void* value, size_t siz
 // What a load takes from the running machine (n64StateLoad) saved as zeros, so two machines in the
 // same state save the same bytes: netplay compares states by their checksums, and pointers, compiled
 // code's bookkeeping and the host's FPU mode differ from one machine (and CPU) to the next. compat
-// and fast stay: a load reads them.
+// and fast stay: a load reads them. pollTried (a64's compiled poll loops) needs nothing back: a
+// block entered sets it anew.
 static void blankRunning(uint8_t* machine) {
 	BLANK(rdram), BLANK(hidden), BLANK(rom), BLANK(romSize), BLANK(cheat.flash);
 	BLANK(rdp), BLANK(hle), BLANK(hleAudio), BLANK(isViewer);
@@ -89,7 +90,7 @@ static void blankRunning(uint8_t* machine) {
 		BLANK(tpak[i].cart.rom), BLANK(tpak[i].cart.romSize);
 	}
 	BLANK(unimplemented), BLANK(stats), BLANK(dd.ipl), BLANK(dd.disk), BLANK(dd.diskSize), BLANK(idle.enabled);
-	BLANK(catchingUp), BLANK(saveDirty), BLANK(cpu.mxcsr);
+	BLANK(catchingUp), BLANK(saveDirty), BLANK(cpu.mxcsr), BLANK(cpu.pollTried);
 }
 
 // Copies size bytes from from (or zeros) to *at and moves on.
@@ -191,6 +192,12 @@ bool n64StateSave(struct N64* n, void* data, size_t size, bool quick) {
 	}
 	PLACE(cpu.lastCount, &now);
 	PLACE(cpu.cop0[CP0_CAUSE], &cause);
+	// The idle loop's traced loads past those its passes are checked against: what a pass traced
+	// again from where a slice left it put there, which no one reads before the next trace writes it.
+	int const kept = n->idle.on ? n->idle.passLoads : 0;
+	size_t const loadSize = sizeof(n->idle.load[0]);
+	PLACE(idle.loads, &kept);
+	place(machine, offsetof(struct N64, idle.load) + (size_t) kept * loadSize, NULL, (sizeof(n->idle.load) / loadSize - (size_t) kept) * loadSize);
 	put(&at, n->rdram, ram);
 	if (keepGl) {
 		put(&at, NULL, ram / 8);

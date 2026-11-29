@@ -501,7 +501,7 @@ static bool idleRun(struct N64* n) {
 	uint32_t pc = (uint32_t) c->pc;
 	struct IdleRegs before, after;
 	idleRegs(c, &before);
-	d->tracing = true, d->fatal = false, d->changed = false, passReset();
+	d->tracing = true, d->fatal = false, d->changed = false, d->loads = 0, passReset();
 	bool once = idleStepBack(n, pc, &before, PASS_LIMIT);
 	d->changed = false, d->loads = 0, passReset();
 	bool twice = once && idleStepBack(n, pc, &before, PASS_LIMIT);
