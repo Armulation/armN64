@@ -628,9 +628,13 @@ bool cpuPeekAddress(struct N64*, uint64_t vaddr, uint32_t* paddr);
 bool cpuCodeAddress(struct N64*, uint64_t vaddr, uint32_t* paddr);
 // Kernel mode, the only mode compiled code runs in.
 bool cpuPlainMode(const struct N64*);
+// What compiled code calls in the middle of an instruction can make an interrupt due (a load waiting
+// for the RDP to finish, say): the cycles it returns have JIT_INTERRUPT set then (the RDP waits return
+// it alone), and the code leaves after the instruction, where the interpreter takes it.
+enum { JIT_INTERRUPT = 1u << 30 };
 uint32_t cpuDcacheMiss(struct N64*, uint32_t vaddr, uint32_t paddr, uint64_t now, bool store);
-void cpuRdpWaitRead(struct N64*, uint32_t paddr, uint32_t len);
-void cpuRdpWaitWrite(struct N64*, uint32_t paddr, uint32_t len);
+uint32_t cpuRdpWaitRead(struct N64*, uint32_t paddr, uint32_t len);
+uint32_t cpuRdpWaitWrite(struct N64*, uint32_t paddr, uint32_t len);
 uint32_t cpuIcacheMiss(struct N64*, uint32_t vaddr, uint32_t paddr);
 // FLE: a read of Count within so many cycles of the last is polling it (cpu.c).
 enum { COUNT_POLL_WITHIN = 4096 };

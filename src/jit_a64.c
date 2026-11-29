@@ -970,6 +970,8 @@ static bool emitCop0(struct Jit* j, uint32_t op) {
 	return true;
 }
 
+static void interruptDue(struct Emitter* e, int reg);
+
 static bool emitInline(struct Jit* j, uint32_t op, uint64_t pc, enum Kind* kind) {
 	struct Emitter* e = &j->e;
 	int rs = (op >> 21) & 31, rt = (op >> 16) & 31, rd = (op >> 11) & 31, sa = (op >> 6) & 31;
@@ -1269,12 +1271,7 @@ static bool emitInline(struct Jit* j, uint32_t op, uint64_t pc, enum Kind* kind)
 	case 0x2F: {
 		// CACHE on the D-cache (and the secondary cache, which isn't there) at an aligned kseg0
 		// address, through cacheOp; I-cache ones, others and a write-back over code leave the block
-		// through the interpreter. So does one starting an I-cache line, which fetches its line
-		// before it writes a D-cache line back, as the interpreter (and x64) has it: the two open
-		// RDRAM rows in that order.
-		if (!j->fast && j->slow->lineStart) {
-			return false;
-		}
+		// through the interpreter.
 		if (((op >> 16) & 3) == 0 && !j->fast) {
 			return false;
 		}
@@ -1300,6 +1297,9 @@ static bool emitInline(struct Jit* j, uint32_t op, uint64_t pc, enum Kind* kind)
 		}
 		writeBack(j);
 		aMov(e, 2, 0);
+		// The time the RSP and RDP are caught up to when a line is written back.
+		aDp(e, A_SUB | W64, 3, LIMIT, LEFT, S_LSL, 0);
+		storeN(e, 3, N64_OFF(cycles), 8);
 		aMovX(e, 0, N);
 		aMovImm(e, 1, op);
 		aMovImm64(e, IP, (uint64_t) (uintptr_t) cpuCacheOp);
@@ -1307,6 +1307,7 @@ static bool emitInline(struct Jit* j, uint32_t op, uint64_t pc, enum Kind* kind)
 		forgetCallerSaved(&j->cache);
 		aDpImm(e, A_ADDS_IMM, ZR, 0, 1);
 		slowIf(j, C_EQ);
+		interruptDue(e, 0);
 		aDp(e, A_SUB | W64, LEFT, LEFT, 0, S_LSL, 0);
 		return true;
 	}
@@ -1373,6 +1374,17 @@ static void reloadPool(struct Emitter* e, const struct Cache* c) {
 
 // The I-cache line holding pc, as fetch checks it; a miss fills it in C (w2 kept for an interrupt
 // check).
+// After C, what it returned in w(reg) with JIT_INTERRUPT (taken off): an interrupt it made due is
+// taken after this instruction, as the interpreter does, the limit brought to now (the cycles,
+// LIMIT - LEFT, kept) so the code leaves there.
+static void interruptDue(struct Emitter* e, int reg) {
+	uint8_t* none = aTbz(e, reg, 30, NULL);
+	aLogicImm(e, A_AND_IMM, reg, reg, ~(uint32_t) JIT_INTERRUPT);
+	aDp(e, A_SUB | W64, LIMIT, LIMIT, LEFT, S_LSL, 0);
+	aMovImm(e, LEFT, 0);
+	patchHere(e, none);
+}
+
 static void icacheCheck(struct Jit* j, uint32_t vaddr, uint32_t paddr, bool toStall) {
 	struct Emitter* e = &j->e;
 	aLdr(e, 0, CPU, CPU_OFF(icacheTag) + 4 * ((vaddr >> 5) & 511));
@@ -1381,11 +1393,15 @@ static void icacheCheck(struct Jit* j, uint32_t vaddr, uint32_t paddr, bool toSt
 	uint8_t* hit = aBcond(e, C_EQ, NULL);
 	flushDirty(e, &j->cache);
 	aPush(e, 2, 3, 16);
+	// The time the RSP and RDP are caught up to when the line comes from RDRAM.
+	aDp(e, A_SUB | W64, 3, LIMIT, LEFT, S_LSL, 0);
+	storeN(e, 3, N64_OFF(cycles), 8);
 	aMovX(e, 0, N);
 	aMovImm(e, 1, vaddr);
 	aMovImm(e, 2, paddr);
 	aMovImm64(e, IP, (uint64_t) (uintptr_t) cpuIcacheMiss);
 	aBlr(e, IP);
+	interruptDue(e, 0);
 	if (toStall) {
 		aLdr(e, 1, CPU, CPU_OFF(stall));
 		aDp(e, A_ADD, 1, 1, 0, S_LSL, 0);
@@ -1643,6 +1659,7 @@ static void rdpWaitCall(struct Emitter* e, const void* f, int size) {
 	aMovImm(e, 2, (uint32_t) size);
 	aMovImm64(e, IP, (uint64_t) (uintptr_t) f);
 	aBlr(e, IP);
+	interruptDue(e, 0);
 	aPop(e, 0, 6, 16);
 }
 
@@ -2588,7 +2605,10 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 		if (lineStart && branch && !delay && !j->fast) {
 			icacheCheck(j, (uint32_t) pc, p, false);
 		}
-		if (!(delay && branch) && emitInline(j, op, pc, &kind)) {
+		// A memory access starting an I-cache line goes through the interpreter, which fetches the line
+		// before the access fills or writes back a D-cache line: the RDRAM rows open in that order.
+		bool const lineAccess = lineStart && !j->fast && (op >> 26) >= 0x20;
+		if (!(delay && branch) && !lineAccess && emitInline(j, op, pc, &kind)) {
 			if (lineStart && !branch && !j->fast) {
 				icacheCheck(j, (uint32_t) pc, p, false);
 			}
@@ -2790,13 +2810,15 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 			aMov(e, 2, 6);
 			aMovX(e, 0, N);
 			aDp(e, A_SUB | W64, 3, LIMIT, LEFT, S_LSL, 0);
-			aMovImm(e, 4, (m->slow->op >> 26) >= 0x28);
+			// A store's opcode has bit 3 set (0x28-0x2F, 0x38-0x3F); 0x30-0x37 (LL, LWC1, LDC1, LD...) load.
+			aMovImm(e, 4, ((m->slow->op >> 26) & 8) != 0);
 			aMovImm64(e, IP, (uint64_t) (uintptr_t) cpuDcacheMiss);
 			aBlr(e, IP);
 			aMov(e, 4, 0);
 			aPop(e, 0, 6, 16);
 			aDpImm(e, A_ADDS_IMM, ZR, 4, 1);
 			slowSite(m->slow, aBcond(e, C_EQ, NULL), &clean);
+			interruptDue(e, 4);
 			aDp(e, A_SUB | W64, LEFT, LEFT, 4, S_LSL, 0);
 			reloadPool(e, &m->cache);
 			aUbfx(e, 1, 0, 4, 9);

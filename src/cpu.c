@@ -130,6 +130,8 @@ static void icacheFill(struct N64* n, uint32_t i, uint32_t paddr) {
 	}
 }
 
+static bool interruptPending(struct N64* n);
+
 // The D-cache line a cached access at cycle now uses, written back if dirty and filled when it
 // misses. A line comes in critical word first: the rest of it is in 4 cycles after the access that
 // missed (3 after a store), and an access to the line before then waits for it (n64-systembench).
@@ -159,26 +161,30 @@ static uint32_t dcacheLine(struct N64* n, uint64_t vaddr, uint32_t paddr, uint64
 
 // For compiled code: a load from a page the RDP may still be drawing to waits for it, as the
 // interpreter's does.
-void cpuRdpWaitRead(struct N64* n, uint32_t paddr, uint32_t len) {
+uint32_t cpuRdpWaitRead(struct N64* n, uint32_t paddr, uint32_t len) {
 	if (paddr < RDRAM_SIZE) {
 		n64RdramRead(n, paddr, len);
 	}
+	return interruptPending(n) ? JIT_INTERRUPT : 0;
 }
 
 // And a store, as n64RdramWrite has it for the RDP and the RSP.
-void cpuRdpWaitWrite(struct N64* n, uint32_t paddr, uint32_t len) {
+uint32_t cpuRdpWaitWrite(struct N64* n, uint32_t paddr, uint32_t len) {
 	if (paddr < RDRAM_SIZE) {
 		if (n->pageFlags[paddr >> 12] & PAGE_RDP) {
 			rdpWaitFor(n, paddr, len);
 		}
 		rspSeesWrite(n, paddr >> 12);
 	}
+	return interruptPending(n) ? JIT_INTERRUPT : 0;
 }
 
 // For compiled code: a D-cache miss as dcacheLine has it; the cycles it costs. UINT32_MAX, with
 // nothing done, when writing the old line back could throw compiled code away (or reach the RCP): the
 // interpreter then runs the access.
 uint32_t cpuDcacheMiss(struct N64* n, uint32_t vaddr, uint32_t paddr, uint64_t now, bool store) {
+	// The time the RSP and RDP are caught up to when the line goes to or comes from RDRAM.
+	n->cycles = now;
 	struct CPU* c = &n->cpu;
 	uint32_t const i = (vaddr >> 4) & 511, back = dcacheAddress(c, i);
 	if (!n->compat && c->dcacheTag[i] != DCACHE_NONE && c->dcacheDirty[i] && (back >= RDRAM_SIZE || (n->pageFlags[back >> 12] & PAGE_CODE))) {
@@ -187,7 +193,7 @@ uint32_t cpuDcacheMiss(struct N64* n, uint32_t vaddr, uint32_t paddr, uint64_t n
 	dcacheLine(n, vaddr, paddr, now, store);
 	uint32_t stall = n->cpu.stall;
 	n->cpu.stall = 0;
-	return stall;
+	return interruptPending(n) ? stall | JIT_INTERRUPT : stall;
 }
 
 static void cacheOp(struct N64* n, uint32_t op, uint64_t vaddr);
@@ -203,7 +209,7 @@ uint32_t cpuCacheOp(struct N64* n, uint32_t op, uint32_t vaddr) {
 	cacheOp(n, op, sext32(vaddr));
 	uint32_t stall = c->stall;
 	c->stall = 0;
-	return stall;
+	return interruptPending(n) ? stall | JIT_INTERRUPT : stall;
 }
 
 // For compiled code: an I-cache miss; the cycles it costs.
@@ -211,7 +217,7 @@ uint32_t cpuIcacheMiss(struct N64* n, uint32_t vaddr, uint32_t paddr) {
 	icacheFill(n, (vaddr >> 5) & 511, paddr);
 	uint32_t stall = n->cpu.stall;
 	n->cpu.stall = 0;
-	return stall;
+	return interruptPending(n) ? stall | JIT_INTERRUPT : stall;
 }
 
 // Whether a block compiled from RDRAM runs what the I-cache would: no line it touches holds other

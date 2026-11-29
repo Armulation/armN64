@@ -1129,6 +1129,16 @@ static void delayPrologue(struct Emitter* e) {
 	xStore(e, 8, CPU_AT(nextPc), RAX);
 }
 
+// After C, what it returned in reg with JIT_INTERRUPT (taken off): an interrupt it made due is taken
+// after this instruction, as the interpreter does, the limit brought to now so the code leaves there.
+static void interruptDue(struct Emitter* e, int reg) {
+	xTestI(e, 4, R(reg), JIT_INTERRUPT);
+	uint8_t* none = xJcc(e, CC_E, NULL);
+	xAluI(e, X_AND, 4, R(reg), (int32_t) ~JIT_INTERRUPT);
+	xMovRR(e, 8, R14, R13);
+	patchHere(e, none);
+}
+
 // The I-cache line holding pc, as fetch checks it; a miss fills it in C (ecx kept for an interrupt
 // check).
 static void icacheCheck(struct Emitter* e, uint32_t vaddr, uint32_t paddr, bool toStall) {
@@ -1137,11 +1147,14 @@ static void icacheCheck(struct Emitter* e, uint32_t vaddr, uint32_t paddr, bool 
 	uint8_t* hit = xJcc(e, CC_E, NULL);
 	xPush(e, RAX);
 	xPush(e, RCX);
+	// The time the RSP and RDP are caught up to when the line comes from RDRAM.
+	xStore(e, 8, N64_AT(cycles), R13);
 	xMovRR(e, 8, RDI, RBX);
 	xMovI(e, RSI, vaddr);
 	xMovI(e, RDX, paddr);
 	xMovI64(e, RAX, (uint64_t) (uintptr_t) cpuIcacheMiss);
 	xCallR(e, RAX);
+	interruptDue(e, RAX);
 	if (toStall) {
 		xAluRR(e, X_ADD, 4, CPU_AT(stall), RAX);
 	} else {
@@ -1414,6 +1427,7 @@ static void rdpWaitCall(struct Emitter* e, const void* f, int size) {
 	xMovI(e, RDX, (uint32_t) size);
 	xMovI64(e, RAX, (uint64_t) (uintptr_t) f);
 	xCallR(e, RAX);
+	interruptDue(e, RAX);
 	xPop(e, R8);
 	xPop(e, RAX);
 }
@@ -1893,7 +1907,10 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 		if (lineStart && branch && !delay && !j->fast) {
 			icacheCheck(e, (uint32_t) pc, p, false);
 		}
-		if (!(delay && branch) && emitInline(j, op, pc, &kind)) {
+		// A memory access starting an I-cache line goes through the interpreter, which fetches the line
+		// before the access fills or writes back a D-cache line: the RDRAM rows open in that order.
+		bool const lineAccess = lineStart && !j->fast && (op >> 26) >= 0x20;
+		if (!(delay && branch) && !lineAccess && emitInline(j, op, pc, &kind)) {
 			if (lineStart && !branch && !j->fast) {
 				icacheCheck(e, (uint32_t) pc, p, false);
 			}
@@ -2046,7 +2063,8 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 		xMovRR(e, 4, RSI, R8);
 		xMovRR(e, 4, RDX, RAX);
 		xMovRR(e, 8, RCX, R13);
-		xMovI(e, R8, (m->slow->op >> 26) >= 0x28);
+		// A store's opcode has bit 3 set (0x28-0x2F, 0x38-0x3F); 0x30-0x37 (LL, LWC1, LDC1, LD...) load.
+		xMovI(e, R8, ((m->slow->op >> 26) & 8) != 0);
 		xMovI64(e, RAX, (uint64_t) (uintptr_t) cpuDcacheMiss);
 		xCallR(e, RAX);
 		xMovRR(e, 4, RDX, RAX);
@@ -2054,6 +2072,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 		xPop(e, RAX);
 		xAluI(e, X_CMP, 4, R(RDX), -1);
 		m->slow->site[m->slow->sites++] = xJcc(e, CC_E, NULL);
+		interruptDue(e, RDX);
 		xAluRR(e, X_ADD, 8, R(R13), RDX);
 		xMovRR(e, 4, RCX, R8);
 		xShiftI(e, X_SHR, 4, R(RCX), 4);
