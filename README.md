@@ -112,13 +112,15 @@ effect while the game runs, the Expansion Pak's when the game restarts.
 
 - **Renderer.** GL is the fastest and can draw above the N64's resolution, but isn't exact. Vulkan
   is the GL renderer drawing with Vulkan, with the same pictures: RetroArch switches to its Vulkan
-  video driver for it, and armN64 uses it by itself when RetroArch already runs Vulkan. CPU and
-  GPU draw exactly as the console does at its own resolution: CPU on the processor (full speed on
-  handhelds), GPU on the graphics chip (for desktop graphics cards; below full speed on handhelds).
-  GPU can also draw higher (Resolution): close to exact, with the native picture kept for what
-  games read back. GL draws a game's high-resolution images (wider than 480 pixels) at half the
-  Resolution, so 2x comes out about 640×480 either way; Resolution Scaling Internal draws them at the
-  full Resolution instead, sharper for up to four times the GPU work in those games.
+  video driver for it, and armN64 uses it by itself when RetroArch already runs Vulkan. Switching to
+  or from Vulkan takes effect when the game is opened again (Close Content, then the game), since
+  RetroArch sets up its graphics only as a game loads; GL, CPU and GPU switch among themselves at
+  once. CPU and GPU draw exactly as the console does at its own resolution: CPU on the processor
+  (full speed on handhelds), GPU on the graphics chip (for desktop graphics cards; below full speed
+  on handhelds). GPU can also draw higher (Resolution): close to exact, with the native picture kept
+  for what games read back. GL draws a game's high-resolution images (wider than 480 pixels) at half
+  the Resolution, so 2x comes out about 640×480 either way; Resolution Scaling Internal draws them
+  at the full Resolution instead, sharper for up to four times the GPU work in those games.
 - **Widescreen.** 16:9 and 16:10 draw more of the scene at the sides with Library graphics; games may
   leave out things just off the 4:3 edges, and full-screen pictures stay stretched. Picture Only
   shows the picture that wide and changes nothing else, for games with their own wide modes.

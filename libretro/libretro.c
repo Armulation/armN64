@@ -161,7 +161,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	  "The controller button that presses the cheat cartridge's own button.",
 	  NULL, "input", { { "r3", "R3" }, { "l3", "L3" }, { "disabled", "Off" }, { NULL, NULL } }, "r3" },
 	{ "armn64_renderer", "Renderer", NULL,
-	  "GL: fastest, HD, not exact. Vulkan: GL's drawing done with Vulkan (RetroArch switches to its Vulkan video driver). CPU: exact, the choice on handhelds. GPU: exact, for desktop graphics cards, also HD.",
+	  "GL: fastest, HD, not exact. Vulkan: GL's drawing done with Vulkan (RetroArch switches to its Vulkan video driver). CPU: exact, the choice on handhelds. GPU: exact, for desktop graphics cards, also HD. Switching to or from Vulkan takes effect when the game is opened again.",
 	  NULL, "video", { { "gl", "GL (Fast, HD)" }, { "vulkan", "Vulkan (Fast, HD)" }, { "gpu", "GPU (Exact, HD)" }, { "cpu", "CPU (Exact, Native)" }, { NULL, NULL } }, "gl" },
 	{ "armn64_resolution", "Resolution", NULL,
 	  "GL and GPU drawing resolution. Auto fits the display with GL and is Native with GPU (exact only at Native). GL draws high-resolution games at half (Resolution Scaling).",
@@ -302,6 +302,9 @@ static bool highLevel(void) {
 
 // Whether the GL renderer draws with Vulkan: in the frontend's Vulkan context.
 static bool vulkanContext;
+// Whether Renderer was Vulkan as the game loaded, and the notice that a switch waits for the game to be
+// opened again given.
+static bool loadedVulkan, rendererTold;
 
 // The renderer the option picks (GL for a value from before Auto went, and for Vulkan, which is GL's
 // drawing done with Vulkan).
@@ -1320,8 +1323,10 @@ bool retro_load_game(const struct retro_game_info* info) {
 	showOptions();
 	// The Vulkan renderer when it's the option; a GL frontend's context; with a Vulkan frontend, a GL
 	// context of the core's own for its pictures, else the Vulkan renderer.
+	loadedVulkan = optionIs(environment, "armn64_renderer", "vulkan");
+	rendererTold = false;
 #ifdef ARMN64_VULKAN
-	vulkanContext = optionIs(environment, "armn64_renderer", "vulkan") && askVulkanContext();
+	vulkanContext = loadedVulkan && askVulkanContext();
 #endif
 	contextGiven = vulkanContext || askHardwareContext();
 	if (!contextGiven) {
@@ -1850,6 +1855,14 @@ static void applyOptions(void) {
 	if (!expansionTold && strcmp(madeExpansion, expansion)) {
 		notify("Expansion Pak: takes effect when the game restarts");
 		expansionTold = true;
+	}
+	// The graphics context is the frontend's from when the game loaded, so Vulkan comes or goes only then.
+	bool const wantVulkan = optionIs(environment, "armn64_renderer", "vulkan");
+	if (wantVulkan == loadedVulkan) {
+		rendererTold = false;
+	} else if ((wantVulkan || !strcmp(renderer(), "gl")) && !rendererTold) {
+		notify(wantVulkan ? "Renderer: Vulkan takes effect when the game is opened again" : "Renderer: leaving Vulkan takes effect when the game is opened again");
+		rendererTold = true;
 	}
 	// The renderer's settings by the option as it is now.
 	chooseRenderer();
