@@ -231,7 +231,7 @@ bool cpuCodeCoherent(struct N64* n, uint32_t vaddr, uint32_t paddr, uint32_t cou
 }
 
 // An instruction word at a translated address.
-static uint32_t fetch(struct N64* n, uint64_t vaddr, uint32_t paddr) {
+static inline __attribute__((always_inline)) uint32_t fetch(struct N64* n, uint64_t vaddr, uint32_t paddr) {
 	struct CPU* c = &n->cpu;
 	if (!c->cachedAccess || n->fast) {
 		if (!c->cachedAccess) {
@@ -247,7 +247,13 @@ static uint32_t fetch(struct N64* n, uint64_t vaddr, uint32_t paddr) {
 		return busRead32(n, paddr);
 	}
 	const uint8_t* w = &c->icacheData[i][paddr & 28];
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	uint32_t word;
+	memcpy(&word, w, 4);
+	return __builtin_bswap32(word);
+#else
 	return (uint32_t) w[0] << 24 | (uint32_t) w[1] << 16 | (uint32_t) w[2] << 8 | w[3];
+#endif
 }
 
 // A line's tag for CACHE Index Store Tag: compiled code holding the words it now claims runs again
@@ -425,6 +431,10 @@ static bool interruptPending(struct N64* n) {
 	return (st & ST_IE) && !(st & (ST_EXL | ST_ERL)) && (cop0[CP0_CAUSE] & st & 0xFF00);
 }
 
+// Counts the TLB's changes (and the lookups compiled code keeps from it), for the interpreter's
+// fetchPage: a page translated through the TLB maps the same while it stays.
+static uint32_t tlbGen;
+
 static uint32_t vpageUnknown(uint32_t page);
 
 // Compiled code finds cached mapped pages through vpages (data, and code's jitTable tags), by 32-bit
@@ -481,6 +491,7 @@ void cpuCachesFromState(struct N64* n, bool keptData) {
 }
 
 void cpuTlbChanged(struct N64* n) {
+	++tlbGen;
 	if (n->vpageFillCount > VPAGE_FILLED) {
 		for (uint32_t page = 0; page < VPAGES; ++page) {
 			n->vpages[page] = n->vpages[VPAGES + page] = vpageUnknown(page);
@@ -749,6 +760,7 @@ static void branchLikely(struct CPU* c, bool taken, uint64_t target) {
 
 static void tlbWrite(struct N64* n, int i) {
 	struct CPU* c = &n->cpu;
+	++tlbGen;
 	struct TLBEntry* e = &c->tlb[i & 31];
 	struct TLBEntry old = *e;
 	// The mask goes by pairs of bits: one with its upper bit clear masks nothing (ares).
@@ -1652,7 +1664,7 @@ static bool wideOp(uint32_t op) {
 }
 
 // The cycle an instruction waits after a load (cpuLoadStall), and its own mark for the next.
-static void loadInterlock(struct CPU* c, uint32_t op) {
+static inline __attribute__((always_inline)) void loadInterlock(struct CPU* c, uint32_t op) {
 	if (cpuLoadStall(op, c->loadMark)) {
 		c->stall += 1;
 	}
@@ -1956,9 +1968,38 @@ bool cpuJitStep(struct N64* n, uint32_t op) {
 	       !cpuPlainMode(n);
 }
 
-void cpuStep(struct N64* n) {
+// The page instructions were last fetched from, which maps the same while the mode and the address
+// width (Status bits 1-7), the ASID and the TLB stay: the interpreter translates an instruction's
+// address once a page. Kept out of the machine, whose states it would change; a machine is told apart
+// by its address.
+static struct {
+	const struct N64* n;
+	uint64_t vpage;
+	uint32_t status, ppage, tlbGen;
+	bool cached;
+} fetchPage;
+
+static inline __attribute__((always_inline)) bool fetchAddress(struct N64* n, uint64_t pc, uint32_t* paddr) {
 	struct CPU* c = &n->cpu;
-	uint32_t now = cpuCount(n);
+	uint32_t const status = ((uint32_t) c->cop0[CP0_STATUS] & 0xFE) | ((uint32_t) c->cop0[CP0_ENTRYHI] & 0xFF) << 8;
+	if (fetchPage.n == n && fetchPage.vpage == pc >> 12 && fetchPage.status == status && fetchPage.tlbGen == tlbGen && !(pc & 3)) {
+		*paddr = fetchPage.ppage | ((uint32_t) pc & 0xFFF);
+		c->cachedAccess = fetchPage.cached;
+		return true;
+	}
+	if (!address(n, pc, 4, false, paddr)) {
+		return false;
+	}
+	fetchPage.n = n, fetchPage.vpage = pc >> 12, fetchPage.status = status, fetchPage.tlbGen = tlbGen;
+	fetchPage.ppage = *paddr & ~0xFFFu, fetchPage.cached = c->cachedAccess;
+	return true;
+}
+
+// One instruction, inlined into the interpreter's loop (cpuRun) and cpuStep.
+static inline __attribute__((always_inline)) void step(struct N64* n) {
+	struct CPU* c = &n->cpu;
+	uint64_t const passed = n->cycles - c->countBase;
+	uint32_t const now = (uint32_t) (n->countCycles == 2 ? passed >> 1 : passed / n->countCycles);
 	if ((uint32_t) ((uint32_t) c->cop0[CP0_COMPARE] - c->lastCount - 1) < now - c->lastCount) {
 		c->cop0[CP0_CAUSE] |= 0x8000;
 	}
@@ -1972,7 +2013,7 @@ void cpuStep(struct N64* n) {
 	}
 	c->intHold = false;
 	uint32_t p;
-	if (!address(n, c->curPc, 4, false, &p)) {
+	if (!fetchAddress(n, c->curPc, &p)) {
 		return;
 	}
 	p ^= endianLanes(c, 4);
@@ -1984,4 +2025,17 @@ void cpuStep(struct N64* n) {
 	c->nextPc += 4;
 	execute(n, op);
 	c->gpr[0] = 0;
+}
+
+void cpuStep(struct N64* n) {
+	step(n);
+}
+
+// Instructions to the slice's end or the next event, each a cycle plus its stalls.
+void cpuRun(struct N64* n) {
+	do {
+		step(n);
+		n->cycles += n->opCycles + n->cpu.stall;
+		n->cpu.stall = 0;
+	} while (n->slice && n->cycles < n->eventAt);
 }

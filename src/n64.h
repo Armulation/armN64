@@ -623,6 +623,7 @@ bool cpuJitStep(struct N64*, uint32_t op);
 void cpuException(struct N64*, int code, int coprocessor);
 void cpuCheckInterrupts(struct N64*);
 uint32_t cpuCount(struct N64*);
+void cpuRun(struct N64*);
 bool cpuPeekAddress(struct N64*, uint64_t vaddr, uint32_t* paddr);
 bool cpuCodeAddress(struct N64*, uint64_t vaddr, uint32_t* paddr);
 // Kernel mode, the only mode compiled code runs in.

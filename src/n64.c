@@ -452,11 +452,9 @@ void n64RunField(struct N64* n) {
 		// One cycle an instruction, plus cache fills, RCP register reads and long operations.
 		if (n->useBlocks) {
 			blocksRun(n);
-		} else do {
-			cpuStep(n);
-			n->cycles += n->opCycles + n->cpu.stall;
-			n->cpu.stall = 0;
-		} while (n->slice && n->cycles < n->eventAt);
+		} else {
+			cpuRun(n);
+		}
 		if (n->rspThread) {
 			rspThreadSlice(n);
 		} else {
