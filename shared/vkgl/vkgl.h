@@ -19,6 +19,18 @@
 
 // The frontend's device (RetroArch's Vulkan interface), with what it asks of a core: its queue taken
 // between lockQueue and unlockQueue, and the picture's image handed over with setImage.
+struct VkglSharedImage {
+	VkImage image;
+	int fd;  // borrowed until the image is replaced or destroyed; -1 means unavailable
+	unsigned width, height;
+	uint64_t offset, pitch, serial;
+};
+
+struct VkglSharing {
+	void* handle;
+	void (*image)(void* handle, unsigned index, const struct VkglSharedImage* image);
+};
+
 struct VkglFrontend {
 	VkInstance instance;
 	VkPhysicalDevice gpu;
@@ -33,6 +45,10 @@ struct VkglFrontend {
 	uint32_t (*syncIndex)(void* handle);
 	uint32_t (*syncIndexMask)(void* handle);
 	void (*waitSyncIndex)(void* handle);
+	// Optional CPU presentation preference; UNDEFINED retains RGBA. A frontend
+	// reading XRGB8888 on little-endian CPUs can avoid a channel conversion with BGRA.
+	VkFormat preferredPictureFormat;
+	const struct VkglSharing* sharing;
 };
 
 // A device the frontend uses as well (libretro's context negotiation): on gpu, or the best GPU when

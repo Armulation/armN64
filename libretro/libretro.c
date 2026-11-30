@@ -12,6 +12,9 @@
 #ifdef ARMN64_VULKAN
 #include "vkgl.h"
 #include "libretro_vulkan.h"
+#ifdef ARMULATORS_APP_VULKAN
+#include "vulkan-present.h"
+#endif
 #endif
 
 #include "libretro.h"
@@ -841,7 +844,11 @@ static void vulkanReset(void) {
 	struct VkglFrontend fe = { vulkan->instance, vulkan->gpu, vulkan->device, vulkan->queue, vulkan->queue_index,
 		                       vulkan->get_instance_proc_addr, vulkan->get_device_proc_addr, vulkan->handle,
 		                       vulkan->lock_queue ? vulkanLock : NULL, vulkan->unlock_queue ? vulkanUnlock : NULL,
-		                       vulkanSyncIndex, vulkanSyncIndexMask, vulkan->wait_sync_index ? vulkanWaitSyncIndex : NULL };
+		                       vulkanSyncIndex, vulkanSyncIndexMask, vulkan->wait_sync_index ? vulkanWaitSyncIndex : NULL, VK_FORMAT_UNDEFINED, NULL };
+#ifdef ARMULATORS_APP_VULKAN
+	fe.preferredPictureFormat = VK_FORMAT_B8G8R8A8_UNORM;
+	environment(ARMULATORS_ENVIRONMENT_VULKAN_SHARING, &fe.sharing);
+#endif
 	char error[256] = "";
 	if (!vkglCreate(&fe, error, sizeof(error))) {
 		logMessage(RETRO_LOG_ERROR, error);

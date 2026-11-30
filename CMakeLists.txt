@@ -104,6 +104,10 @@ target_link_options(armn64_libretro PRIVATE -Wl,--version-script=${CMAKE_CURRENT
 option(ARMN64_APP "Build armn64, the standalone SDL2 app" OFF)
 if(ARMN64_APP)
 	add_subdirectory(armulators)
+	set(APP_VULKAN_ARGS)
+	if(ARMN64_LINKER_LANGUAGE STREQUAL "CXX")
+		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/vulkan/include)
+	endif()
 	armulators_app(armn64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c libretro/vkpresent.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB})
+		SOURCES libretro/libretro.c libretro/vkpresent.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB} ${APP_VULKAN_ARGS})
 endif()
