@@ -92,22 +92,25 @@ float s9(float v) { v = floor(v * 255.0 + 0.5); return v - 512.0 * step(256.0, v
 // Returns a texel and the next one on each axis (the coordinate one whole texel on, as the filter takes
 // it) as s0, s1, t0, t1, along with the first texel's fractions. Clamping matches rdp.c: below 0 goes to
 // 0, anything else to at most the last texel, whatever that is. Both axes are done at once, with c,
-// shift, lo, hi, cm and mask holding a value per axis. Choices are made by multiplying, so the compiler
-// sees one piece of code.
+// shift, lo, hi, cm and mask holding a value per axis. Whatever depends only on the tile is the same for
+// the whole draw, so the compiler works it out once in the shader's preamble. Per pixel there are only
+// selects, shifts and masks, never an integer multiply, which takes three instructions on Adreno.
 ivec4 wrapCoords(ivec2 c, ivec2 shift, ivec2 lo, ivec2 hi, ivec2 cm, ivec2 mask, out ivec2 frac) {
-	ivec2 down = ivec2(lessThan(shift, ivec2(11))), up = (16 - shift) * (1 - down);
-	c = (c >> (shift * down)) << up;
-	ivec2 step = ivec2(32) << up;
+	bvec2 down = lessThan(shift, ivec2(11));
+	c = (c >> mix(ivec2(0), shift, down)) << mix(16 - shift, ivec2(0), down);
+	ivec2 step = ivec2(32) << mix(16 - shift, ivec2(0), down);
 	c -= lo << 3;
 	ivec4 p = ivec4(c.x, c.x + step.x, c.y, c.y + step.y);
-	ivec4 limit = min(p, ((hi - lo) << 3).xxyy) * ivec4(greaterThanEqual(p, ivec4(0)));
-	ivec4 m = mask.xxyy, has = ivec4(notEqual(m, ivec4(0)));
-	ivec4 clampIt = max(ivec4(notEqual(cm.xxyy & 2, ivec4(0))), 1 - has);
-	p += (limit - p) * clampIt;
+	ivec4 m = mask.xxyy;
+	bvec4 has = notEqual(m, ivec4(0)), clampIt = bvec4(uvec4(notEqual(cm.xxyy & 2, ivec4(0))) | uvec4(not(has)));
+	p = mix(p, mix(ivec4(0), min(p, ((hi - lo) << 3).xxyy), greaterThanEqual(p, ivec4(0))), clampIt);
 	frac = p.xz & 31;
 	ivec4 i = p >> 5;
-	i ^= -((i >> m) & 1) * (ivec4(notEqual(cm.xxyy & 1, ivec4(0))) * has);
-	return i + ((i & ((ivec4(1) << m) - 1)) - i) * has;
+	// Mirror: a set bit m flips the bits below it. Shifting bit m up to the sign and back gives all ones.
+	ivec4 mirror = mix(ivec4(0), ivec4(-1), bvec4(uvec4(notEqual(cm.xxyy & 1, ivec4(0))) & uvec4(has)));
+	i ^= ((i << (31 - m)) >> 31) & mirror;
+	// Mask: keep the bits below m, or all of them if there's no mask.
+	return i & mix(ivec4(-1), (ivec4(1) << m) - 1, has);
 }
 // Rows past the image's period (TMEM wrapping) repeat the rows one period earlier. The remainder is
 // done in floats, which can be off by one, and then corrected.
@@ -149,6 +152,7 @@ ivec2 texCoord() {
 		bool carry = w <= 0;
 		w &= 0x7FFF;
 		// Get the top bit from the float's exponent. 0 has no top bit and gets the largest shift.
+		// findMSB would do, but GLSL ES 3.00 and GL 3.30, which gfx's GL backend targets, don't have it.
 		int shift = min(14 - ((floatBitsToInt(float(w)) >> 23) - 127), 14);
 		int norm = (w << shift) & 0x3FFF;
 		ivec2 e = rcpTable[norm >> 8];
@@ -224,8 +228,13 @@ vec4 sampleFast(sampler2D t, ivec4 a, ivec4 b, ivec4 c, ivec4 image, vec2 stf, i
 
 // rdp.c's noise is a hash of the pixel (at the RDP's resolution), the primitive's number and what the
 // noise is for (the combiner's channels 0-2, the dither 4, the alpha dither 5, the alpha compare 6).
+// The pixel at the RDP's resolution is the GPU's pixel divided by the scale, done in floats because
+// Adreno has no integer divide. The pixel's center, x + 0.5, is at least half a pixel inside the RDP's
+// pixel, which is far more than the float error.
+ivec2 rdpPixel() { return ivec2(gl_FragCoord.xy * (1.0 / float(u.scale))); }
+
 uint pixelNoise(uint tag) {
-	uvec2 p = uvec2(gl_FragCoord.xy) / uint(u.scale);
+	uvec2 p = uvec2(rdpPixel());
 	uint h = p.x * 0x9E3779B1u ^ p.y * 0x85EBCA77u ^ vSeq * 0xC2B2AE3Du ^ tag;
 	h ^= h >> 15;
 	h *= 0x2C1B3C6Du;
@@ -369,7 +378,7 @@ ivec3 ditherMatrix(uint modes) {
 		uint h = pixelNoise(4u);
 		return ivec3(uvec3(h, h >> 3, h >> 6) & 7u);
 	}
-	ivec2 px = ivec2(gl_FragCoord.xy) / u.scale;
+	ivec2 px = rdpPixel();
 	int i = (px.y & 3) * 4 + (px.x & 3);
 	return ivec3((modes & 64u) != 0u ? bayer[i] : magic[i]);
 }
@@ -475,7 +484,7 @@ void main() {
 		if (alphaDither() != 3u && !SIMPLE) {
 			// rdp.c ditherAt's alpha: noise or the color's matrix value (inverted in mode 1), added to the
 			// pixel's alpha and the shade's alpha.
-			ivec2 ap = ivec2(gl_FragCoord.xy) / u.scale;
+			ivec2 ap = rdpPixel();
 			int rgbMode = (modes & 0x80000000u) != 0u ? 2 : (modes & 32u) != 0u ? ((modes & 64u) != 0u ? 1 : 0) : 3;
 			int i = (ap.y & 3) * 4 + (ap.x & 3), mv = rgbMode == 1 || rgbMode == 3 ? bayer[i] : magic[i];
 			int ad = alphaDither() == 2u ? int(pixelNoise(5u) & 7u) : alphaDither() == 1u ? ~mv & 7 : mv;

@@ -8,5 +8,7 @@ layout(push_constant) uniform Params {
 } p;
 
 void main() {
-	gl_FragDepth = texelFetch(depth, ivec2(gl_FragCoord.xy) / p.params.z - p.params.xy, 0).r;
+	// Divided by the scale in floats because Adreno has no integer divide. The pixel's center is at least
+	// half a pixel inside its depth image pixel, far more than the float's error.
+	gl_FragDepth = texelFetch(depth, ivec2(gl_FragCoord.xy * (1.0 / float(p.params.z))) - p.params.xy, 0).r;
 }

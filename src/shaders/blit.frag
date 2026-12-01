@@ -17,9 +17,13 @@ layout(push_constant) uniform Params {
 
 layout(location = 0) out vec4 color;
 
+// Divides the pixel position by a scale in floats, because Adreno has no integer divide. The pixel's
+// center is at least half a pixel inside the scaled pixel, far more than the float's error.
+ivec2 pixelOver(int scale) { return ivec2(gl_FragCoord.xy * (1.0 / float(scale))); }
+
 void main() {
 	if (KIND == 0) {
-		ivec2 at = ivec2(gl_FragCoord.xy) / p.params.w;
+		ivec2 at = pixelOver(p.params.w);
 		int i = at.y * p.params.y + at.x;
 		vec4 c = texelFetch(source, ivec2(i % p.params.x, i / p.params.x) * p.params.z + p.params.z / 2, 0);
 		vec3 v = floor(floor(c.rgb * 255.0 + 0.5) / 8.0);
@@ -28,7 +32,7 @@ void main() {
 		vec3 v = floor(texelFetch(source, ivec2(gl_FragCoord.xy), 0).rgb * 255.0 + 0.5);
 		color = vec4(min(floor(sqrt(v * 256.0) + 0.001), 255.0) / 255.0, 1.0);
 	} else if (KIND == 2) {
-		color = texelFetch(source, ivec2(gl_FragCoord.xy) / p.params.x, 0);
+		color = texelFetch(source, pixelOver(p.params.x), 0);
 	} else {
 		color = vec4(0.0, 0.0, 0.0, 1.0 / 255.0);
 	}
