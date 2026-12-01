@@ -13,8 +13,10 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -ffp-contract=off -fno-m
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 11)
 	add_compile_options(-fno-tree-slp-vectorize)
 endif()
-# Off where the toolchain picks the CPU (a distribution's package for each device).
-option(ARMN64_TUNE "Build for x86-64-v2 or the Cortex-A55" ON)
+# Turn this off when the toolchain picks the CPU (a distribution's package for each device). ARM builds
+# target ARMv8.0 because many handheld CPUs lack the ARMv8.1 atomics; GCC's outline atomics still use
+# them on CPUs that have them.
+option(ARMN64_TUNE "Build for x86-64-v2, or ARMv8.0 tuned for the Cortex-A55" ON)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 	if(ARMN64_TUNE)
 		add_compile_options(-march=x86-64-v2)
@@ -23,7 +25,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 	add_compile_definitions(N64_HAS_JIT)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND EXISTS ${CMAKE_SOURCE_DIR}/src/jit_a64.c)
 	if(ARMN64_TUNE)
-		add_compile_options(-march=armv8.2-a -mtune=cortex-a55)
+		add_compile_options(-march=armv8-a -mtune=cortex-a55)
 	endif()
 	set(JIT_SOURCES src/jit_a64.c src/rsp_jit.c src/rsp_jit_a64.c)
 	add_compile_definitions(N64_HAS_JIT)
