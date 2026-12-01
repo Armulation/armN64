@@ -22,6 +22,9 @@
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "arithmetics.h"
 
@@ -118,6 +121,29 @@ void adpcm_compute_residuals(int16_t* dst, const int16_t* src,
     size_t i;
 
     assert(count <= 8);
+
+#if defined(__ARM_NEON)
+    /* armN64: all eight at once. Each output depends only on the inputs, not on earlier outputs. rdot's
+     * sum over the inputs before it through book2 is the inputs shifted along m lanes times book2[m - 1],
+     * so all eight can be computed together. The 32-bit sums wrap the same way the scalar ones do, and
+     * the saturating narrow matches clamp_s16(accu >> 11). */
+    if (count == 8) {
+        const int16x8_t s = vld1q_s16(src), b1 = vld1q_s16(book1), b2 = vld1q_s16(book2), z = vdupq_n_s16(0);
+        int32x4_t lo = vshll_n_s16(vget_low_s16(s), 11), hi = vshll_n_s16(vget_high_s16(s), 11);
+        lo = vmlal_n_s16(lo, vget_low_s16(b1), l1);
+        hi = vmlal_n_s16(hi, vget_high_s16(b1), l1);
+        lo = vmlal_n_s16(lo, vget_low_s16(b2), l2);
+        hi = vmlal_n_s16(hi, vget_high_s16(b2), l2);
+#define RDOT_TERM(m) { \
+            const int16x8_t moved = vextq_s16(z, s, 8 - (m)); \
+            lo = vmlal_laneq_s16(lo, vget_low_s16(moved), b2, (m) - 1); \
+            hi = vmlal_laneq_s16(hi, vget_high_s16(moved), b2, (m) - 1); }
+        RDOT_TERM(1) RDOT_TERM(2) RDOT_TERM(3) RDOT_TERM(4) RDOT_TERM(5) RDOT_TERM(6) RDOT_TERM(7)
+#undef RDOT_TERM
+        vst1q_s16(dst, vcombine_s16(vqshrn_n_s32(lo, 11), vqshrn_n_s32(hi, 11)));
+        return;
+    }
+#endif
 
     for(i = 0; i < count; ++i) {
         int32_t accu = (int32_t)src[i] << 11;
