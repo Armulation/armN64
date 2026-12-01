@@ -1380,6 +1380,14 @@ static int triangleDz(const uint64_t* w, int op) {
 	return normalizeDz(sum & 0xFFFF) & 0xFFFF;
 }
 
+int rdpTriangleDz(const uint64_t* w, int op) {
+	return triangleDz(w, op);
+}
+
+int rdpDzEncode(int dz) {
+	return dzEncode(dz);
+}
+
 // The first and past-the-last scanline with a sub-scanline inside the triangle and the scissor.
 static void triangleRows(const struct RDP* r, const struct Edges* t, int* first, int* end) {
 	int top = t->yh < r->scissorY0 ? r->scissorY0 : t->yh;
@@ -3973,7 +3981,8 @@ float rdpDepthIn(struct N64* n, uint32_t zAddr, uint32_t width, int x, int y) {
 	return (float) zDecompress((uint16_t) (n->rdram[a] << 8 | n->rdram[a + 1])) / 0x3FFFF;
 }
 
-// Starts a run of commands: the renderers or the GPU on first use, and when the RDP can take them.
+// Starts a run of commands. Creates the renderers or the GPU RDP on first use, and works out when the
+// RDP can take the commands.
 static struct RDP* beginCommands(struct N64* n, uint64_t* begin) {
 	struct RDP* r = state(n);
 	if (n->rdpGpu && !r->gpu) {

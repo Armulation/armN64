@@ -12,6 +12,11 @@
 // say. FETCH reads the image's pixel where it draws (framebuffer fetch) and blends the way the RDP does.
 // Each of those also comes with DEPTH, which writes the fragment's depth (the primitive's depth,
 // MODE_PRIM_DEPTH). Pipelines that don't need it leave DEPTH out so the GPU can test depth early.
+//
+// With FETCH and the coverage model (glr.c CVG_ON), the image's alpha holds the RDP's coverage in its top
+// 3 bits, plus 16 to mark a pixel as drawn (glr.c COVER_DRAWN). Each triangle's samples come from its
+// edges, and the shader decides whether to keep the pixel, blends it and writes its coverage the way
+// rdp.c shadePixel does.
 
 // The combine mode's high and low words, the modes (glr.c's MODE_*) and the level of detail. In LOD,
 // bit 0 means it's worked out, 1 that it picks the tiles, 2 sharpen, 3 detail, bits 4-6 hold the
@@ -21,7 +26,7 @@ layout(constant_id = 1) const uint KEY_LO = 0u;
 layout(constant_id = 2) const uint MODES = 0u;
 layout(constant_id = 3) const uint LOD = 0u;
 // 1: the first cycle reads the last COMBINED. Bits 1-2: the alpha dither (3 for none). 8: the alpha
-// compare is against noise.
+// compare is against noise. From bit 4 up: the coverage model's modes (coverFlags).
 layout(constant_id = 4) const uint FLAGS = 0u;
 // 1: DYNAMIC. 2: Shader Accuracy Fast (SIMPLE), which does the combiner and perspective in the GPU's
 // floats with no dither. 4: FLE, where the GPU's sampler samples the tiles it can wrap and filter.
@@ -42,9 +47,11 @@ layout(std140, set = 0, binding = 8) uniform Draw {
 	int persp, scale;
 	ivec4 tile[24];
 	ivec4 image[8];
+	// The scissor's left and right edges for the samples, in the form coverage() uses
+	ivec4 cover;
 } u;
 // The key for DYNAMIC: the words above, then the flags laid out as in FLAGS (read combined, alpha
-// dither, compare noise).
+// dither, compare noise, the coverage model's modes).
 layout(push_constant) uniform Any {
 	uvec4 key;
 	uvec4 flags;
@@ -65,6 +72,9 @@ layout(input_attachment_index = 0, set = 0, binding = 10) uniform subpassInput t
 layout(location = 0) in vec4 vShade;
 layout(location = 1) in vec3 vTex;
 layout(location = 2) flat in uint vSeq;
+// The primitive's edges (glr.c coverEdges)
+layout(location = 3) flat in ivec4 vEdges0;
+layout(location = 4) flat in ivec4 vEdges1;
 
 layout(location = 0) out vec4 color;
 
@@ -77,6 +87,10 @@ uint keyWord(int i) {
 bool readsCombined() { return DYNAMIC ? any.flags.x != 0u : (FLAGS & 1u) != 0u; }
 uint alphaDither() { return DYNAMIC ? any.flags.y : (FLAGS >> 1u) & 3u; }
 bool compareNoise() { return DYNAMIC ? any.flags.z != 0u : (FLAGS & 8u) != 0u; }
+// The coverage model's modes (glr.c CVG_*): 1 on, 2 samples taken from the edges (otherwise all are in),
+// 4 antialiasing, bits 3-4 cvg_dest, 32 color on coverage, 64 image read, 128 force blend, 256 coverage
+// times alpha, 512 alpha as coverage.
+uint coverFlags() { return DYNAMIC ? any.flags.w : FLAGS >> 4u; }
 
 vec3 e8(vec3 v) { return floor(v * 255.0 + 0.5); }
 float e8(float v) { return floor(v * 255.0 + 0.5); }
@@ -391,12 +405,108 @@ vec3 dither(vec3 rgb, ivec3 m, bool image16) {
 	return vec3(o) / 255.0;
 }
 
+// Works out the RDP's samples for this pixel (rdp.c span and coverageMask) from the primitive's edges
+// (glr.c coverEdges). There are two on each of the pixel's four sub-lines, at eighths 0 and 4 of the
+// pixel on even sub-lines and 2 and 6 on odd ones. A sample is in if it lies at or after the left edge,
+// before the right edge, and inside the scissor. The RDP rounds an edge to eighths, up to an odd one,
+// which against an even eighth is the same as the edge itself. At a larger scale the GPU's pixels are
+// the RDP's as it would draw at that scale. Returns how many samples are in. first says whether the
+// first one is, and at gives the first one that is, as rdp.c sampleOffset has it (quarter pixels
+// across, sub-lines down).
+int coverage(out bool first, out ivec2 at) {
+	ivec2 p = ivec2(gl_FragCoord.xy);
+	int q = p.y << 2, ym = vEdges1.w & 0xFFFF;
+	ivec4 j = ivec4(q) + ivec4(0, 1, 2, 3);
+	// Each edge at the row's four sub-lines, with only one integer multiply per edge because each one
+	// takes three instructions on Adreno.
+	int dh = vEdges0.y, dm = vEdges0.w, dl = vEdges1.y;
+	ivec4 h = ivec4(vEdges0.x + q * dh) + ivec4(0, dh, dh << 1, dh + (dh << 1));
+	ivec4 m = ivec4(vEdges0.z + q * dm) + ivec4(0, dm, dm << 1, dm + (dm << 1));
+	ivec4 l = ivec4(vEdges1.x + q * dl) + ivec4(0, dl, dl << 1, dl + (dl << 1));
+	ivec4 minor = mix(l, m, lessThan(j, ivec4(ym)));
+	bool flip = (vEdges1.w & 0x10000) != 0;
+	ivec4 left = max(flip ? h : minor, ivec4(u.cover.x)), right = min(flip ? minor : h, ivec4(u.cover.y));
+	// A sample is in when its unsigned distance from the left edge is less than the sub-line's width.
+	// Sub-lines outside the primitive's rows have no width.
+	bvec4 rows = bvec4(uvec4(greaterThanEqual(j, ivec4(vEdges1.z & 0xFFFF))) & uvec4(lessThan(j, ivec4((vEdges1.z >> 16) & 0xFFFF))));
+	uvec4 width = uvec4(mix(ivec4(0), max(right - left, ivec4(0)), rows));
+	ivec4 a = ivec4(p.x << 15) + ivec4(0, 8192, 0, 8192) - left;
+	bvec4 inA = lessThan(uvec4(a), width), inB = lessThan(uvec4(a + 16384), width);
+	first = inA.x;
+	at = ivec2(0);
+	for (int k = 3; k >= 0; --k) {
+		if (inB[k]) at = ivec2(2 + (k & 1), k);
+		if (inA[k]) at = ivec2(k & 1, k);
+	}
+	return int(dot(vec4(inA), vec4(1.0)) + dot(vec4(inB), vec4(1.0)));
+}
+
+// The RDP's bit-serial divider for an antialiased blend (rdp.c blendDivide). d holds the top bits of the
+// factors' sum and n those of the blended sum.
+vec3 divideBits(int d, ivec3 n) {
+	int inv = ~d & 15;
+	ivec3 partial = (ivec3(inv + 1) + (n >> 8)) & 7, res = ivec3(0);
+	for (int k = 0; k < 8; ++k) {
+		ivec3 bit = (n >> (7 - k)) & 1;
+		bvec3 carry = notEqual(res & (0x100 >> k), ivec3(0));
+		ivec3 t = mix(ivec3(d) + (partial << 1) + bit, ivec3(inv + 1) + (partial << 1) + bit, carry);
+		partial = t & 7;
+		res |= ((t >> 4) & 1) << (7 - k);
+	}
+	return vec3(res);
+}
+// One of the blender's color inputs (0-255): the pixel, memory, the blend color or fog.
+vec3 blendPick(int sel, vec3 pixel, vec3 memory) {
+	return sel == 0 ? pixel : sel == 1 ? memory : sel == 2 ? e8(u.blend.rgb) : e8(u.fog.rgb);
+}
+// rdp.c blendColor in its integers (all 0-255 here): P * A + M * (B + 1) over 32, or divided by the
+// factors' sum through the divider. Memory alpha as B shifts the factors. A's shift is taken as 0
+// because the GPU's depth keeps no slope to compare with.
+vec3 rdpBlend(int sel, vec3 pixel, float pixelA, vec3 memory, float memoryA, float shadeA, bool divide, int shiftB) {
+	int sa = (sel >> 2) & 3, sb = (sel >> 6) & 3;
+	float a = sa == 0 ? pixelA : sa == 1 ? e8(u.fog.a) : sa == 2 ? shadeA : 0.0;
+	float b = sb == 0 ? 255.0 - a : sb == 1 ? memoryA : sb == 2 ? 255.0 : 0.0;
+	float fa = floor(a * 0.125), fb = floor(b * 0.125);
+	if (sb == 1) {
+		fa -= mod(fa, 4.0);
+		fb = floor(fb * exp2(-float(shiftB)));
+		fb += 3.0 - mod(fb, 4.0);
+	}
+	vec3 sum = blendPick(sel & 3, pixel, memory) * fa + blendPick((sel >> 4) & 3, pixel, memory) * (fb + 1.0);
+	if (!divide) return mod(floor(sum * (1.0 / 32.0)), 256.0);
+	float d = fa - mod(fa, 4.0) + fb - mod(fb, 4.0) + 4.0;
+	vec3 n = mod(floor(sum * 0.25), 2048.0);
+	// With memory alpha as B and a factor sum of at most 8, as on antialiased edges where the coverages
+	// add up to less than 8, the divider gives the true quotient. Otherwise use its bit-serial result.
+	if (sb == 1 && d <= 32.0) return floor((n + 0.5) / (d * 0.25));
+	return divideBits(int(d) >> 2, ivec3(n));
+}
+
 void main() {
-	uint modes = keyWord(2), lod = keyWord(3);
+	uint modes = keyWord(2), lod = keyWord(3), cf = coverFlags();
 	int cycleType = int(modes & 3u), first = int((modes >> 8) & 255u), last = int((modes >> 16) & 255u);
 	bool ditherOn = (modes & 32u) != 0u && !SIMPLE, image16 = (modes & 128u) != 0u;
+	// The coverage model (FETCH only): how many samples are in (all of them for a rectangle) and whether
+	// the first one is. With antialiasing, a pixel with no samples in is dropped, since the GPU draws an
+	// antialiased triangle grown by a pixel's samples.
+	bool coverOn = false;
+#ifdef FETCH
+	coverOn = (cf & 1u) != 0u;
+#endif
+	bool masked = coverOn && (cf & 2u) != 0u && cycleType < 2, aa = (cf & 4u) != 0u;
+	int samples = 8;
+	bool firstIn = true;
+	ivec2 sampleAt = ivec2(0);
+	if (masked) samples = coverage(firstIn, sampleAt);
+	bool none = masked && aa && samples == 0;
 	combined = readsCombined() ? u.lastCombined : vec4(0.0);
 	shade = (modes & 16u) != 0u ? vShade : vec4(0.0);
+	if (masked && (modes & 16u) != 0u) {
+		// Take the shade at the first sample that is in (rdp.c sampleOffset), offset from the GPU pixel's
+		// corner.
+		vec4 across = dFdx(vShade), down = dFdy(vShade);
+		shade = clamp(vShade + across * (float(sampleAt.x) * 0.25) + down * (float(sampleAt.y) * 0.25), 0.0, 1.0);
+	}
 	lodFrac = 0.0;
 	tex0 = vec4(0.0), tex1 = vec4(0.0);
 	if ((modes & 8u) != 0u) {
@@ -410,6 +520,14 @@ void main() {
 		} else {
 			st = texCoord();
 		}
+		// rdp.c levelOfDetail's texel step to the next pixel and line. This comes before a pixel without
+		// samples is discarded, because its neighbours take their steps from it too.
+		int l = 0;
+		if ((lod & 1u) != 0u) {
+			vec2 fst = vec2(st);
+			l = int(max(max(abs(dFdx(fst.x)), abs(dFdx(fst.y))), max(abs(dFdy(fst.x)), abs(dFdy(fst.y)))));
+		}
+		if (none) discard;
 		int maxLevel = int(lod >> 4) & 7, minLevel = int(lod >> 8) & 31;
 		bool sharpen = (lod & 4u) != 0u, detail = (lod & 8u) != 0u;
 		int levels = (lod & 2u) != 0u ? min(maxLevel + (detail ? 2 : 1), 8) : 0;
@@ -423,10 +541,7 @@ void main() {
 			}
 		}
 		if ((lod & 1u) != 0u) {
-			// rdp.c levelOfDetail: the texel step to the next pixel and line, the level, the fraction between
-			// levels and the tiles to sample.
-			vec2 fst = vec2(st);
-			int l = int(max(max(abs(dFdx(fst.x)), abs(dFdx(fst.y))), max(abs(dFdy(fst.x)), abs(dFdy(fst.y)))));
+			// rdp.c levelOfDetail: the level, the fraction between levels and the tiles to sample.
 			l = l >= 0x4000 ? (l & 0x3FFF) | 0x4000 : l;
 			bool magnify = l < 32;
 			int level = 0;
@@ -449,12 +564,16 @@ void main() {
 			}
 		}
 	}
+	if (none) discard;
+	// The first cycle's alpha, for two-cycle mode's alpha compare.
+	float firstAlpha = 0.0;
 	if (cycleType == 2) {
 		// Copy mode takes the texel as it is.
 		combined = tex0;
 	} else {
 		if (cycleType == 1) {
 			cycle(0, true, false);
+			firstAlpha = combined.a;
 			// The second cycle sees the pipelined texels, with texel 1 as texel 0 and texel 0 as texel 1
 			// (rdp.c's shadePixel).
 			vec4 swapped = tex0;
@@ -463,20 +582,96 @@ void main() {
 		}
 		cycle(1, false, cycleType == 1);
 	}
-	// With coverage times alpha, a pixel with no coverage left is dropped. With alpha as coverage,
-	// alpha is full inside the primitive.
-	if ((modes & 0x4000000u) != 0u && combined.a < 0.125) discard;
-	if ((modes & 0x8000000u) != 0u) combined.a = 1.0;
+	if (!coverOn) {
+		// With coverage times alpha, a pixel with no coverage left is dropped. With alpha as coverage,
+		// alpha is full inside the primitive.
+		if ((modes & 0x4000000u) != 0u && combined.a < 0.125) discard;
+		if ((modes & 0x8000000u) != 0u) combined.a = 1.0;
+	}
 	// The alpha compare. Copy mode drops texels with no alpha, and the other modes drop pixels below the
-	// blend alpha or noise (Mission: Impossible's static).
-	if ((modes & 4u) != 0u) {
+	// blend alpha or noise (Mission: Impossible's static). The coverage model does it further down.
+	if ((modes & 4u) != 0u && (!coverOn || cycleType == 2)) {
 		if (cycleType == 2 ? combined.a == 0.0 : compareNoise() ? combined.a * 255.0 < float(pixelNoise(6u) & 255u) : combined.a < u.blend.a) discard;
 	}
 #ifdef DEPTH
 	gl_FragDepth = (modes & 0x2000000u) != 0u ? u.primDepth : gl_FragCoord.z;
 #endif
 #ifdef FETCH
-	if (cycleType < 2) {
+	if (coverOn && cycleType < 2) {
+		// rdp.c shadePixel from the combiner on, in its integers. The alpha dither is noise or the color's
+		// matrix value, inverted in mode 1.
+		int ad = 0;
+		if (alphaDither() != 3u && !SIMPLE) {
+			ivec2 ap = rdpPixel();
+			int rgbMode = (modes & 0x80000000u) != 0u ? 2 : (modes & 32u) != 0u ? ((modes & 64u) != 0u ? 1 : 0) : 3;
+			int i = (ap.y & 3) * 4 + (ap.x & 3), mv = rgbMode == 1 || rgbMode == 3 ? bayer[i] : magic[i];
+			ad = alphaDither() == 2u ? int(pixelNoise(5u) & 7u) : alphaDither() == 1u ? ~mv & 7 : mv;
+		}
+		// Alpha with 255 counted as 256. Coverage times alpha scales the coverage, and alpha as coverage
+		// replaces alpha with it. Otherwise alpha is dithered.
+		bool timesAlpha = (cf & 256u) != 0u, alphaCvg = (cf & 512u) != 0u;
+		float ca = e8(combined.a);
+		float alpha = ca + floor((ca + 1.0) / 256.0);
+		int cvg = samples;
+		float scaled = float(cvg * 32);
+		if (timesAlpha) {
+			scaled = floor((alpha * float(cvg) + 4.0) * 0.125);
+			cvg = int(scaled) >> 5;
+		}
+		alpha = clamp(alphaCvg ? scaled : alpha + float(ad), 0.0, 255.0);
+		float shadeA = min(e8(shade.a) + float(ad), 255.0);
+		if ((modes & 4u) != 0u) {
+			// Two-cycle mode compares the first cycle's alpha, the same way.
+			float reference = alpha;
+			if (cycleType == 1) {
+				float a0 = clamp9(vec4(floor(firstAlpha * 255.0 + 0.5))).x;
+				a0 += floor((a0 + 1.0) / 256.0);
+				a0 = alphaCvg ? (timesAlpha ? floor((a0 * float(samples) + 4.0) * 0.125) : float(samples * 32)) : a0 + float(ad);
+				reference = clamp(a0, 0.0, 255.0);
+			}
+			if (reference < (compareNoise() ? float(pixelNoise(6u) & 255u) : e8(u.blend.a))) discard;
+		}
+		// Antialiasing keeps a pixel with any coverage left. Without it the first sample decides, as the
+		// GPU's rasterizer already has.
+		if (aa && cvg == 0) discard;
+		// The image's pixel. Its coverage comes from the image with image read and is full otherwise, and a
+		// 16-bit image keeps 5 bits.
+		vec4 image = subpassLoad(target);
+		int memCvg = (cf & 64u) != 0u ? int(floor(image.a * 255.0 + 0.5)) >> 5 : 7;
+		float memA = float(memCvg * 32);
+		vec3 memory = floor(image.rgb * 255.0 + 0.5);
+		if (image16) memory = vec3((ivec3(memory) >> 3) << 3);
+		// Antialiasing doesn't blend over a pixel where the coverage would wrap past full. The depth's
+		// "farther" is taken as true, since the GPU's depth test has passed.
+		bool overflow = cvg + memCvg >= 8, forceBlend = (cf & 128u) != 0u;
+		bool blend = forceBlend || (!overflow && aa);
+		int shiftB = (vEdges1.w >> 17) & 7;
+		vec3 pixel = floor(combined.rgb * 255.0 + 0.5);
+		// The first of two cycles always blends, without the divide, and its result becomes the last
+		// cycle's pixel.
+		if (cycleType == 1) pixel = rdpBlend(first, pixel, alpha, memory, memA, shadeA, false, shiftB);
+		vec3 o;
+		if ((cf & 32u) != 0u && !overflow) {
+			// Color on coverage: until the coverage wraps, the result is M (usually memory).
+			o = blendPick((last >> 4) & 3, pixel, memory);
+		} else if (!blend || (((last >> 2) & 3) == 0 && ((last >> 6) & 3) == 0 && alpha >= 255.0)) {
+			// No blend, or an opaque pixel blended with A and 1 - A: the result is P.
+			o = blendPick(last & 3, pixel, memory);
+		} else {
+			o = rdpBlend(last, pixel, alpha, memory, memA, shadeA, !forceBlend, shiftB);
+		}
+		color.rgb = o / 255.0;
+		if (ditherOn) color.rgb = dither(color.rgb, ditherMatrix(modes), image16);
+		else if (image16) { ivec3 c5 = ivec3(o); c5 = (c5 >> 3) << 3 | c5 >> 5; color.rgb = vec3(c5) / 255.0; }
+		// The coverage to store, as cvg_dest says: clamp (the sum when blending, else one less), wrap, zap
+		// (full) or save.
+		int dest = int(cf >> 3u) & 3;
+		int kept = dest == 0 ? (blend ? cvg + memCvg : cvg - 1) : dest == 1 ? (cvg + memCvg) & 7 : dest == 2 ? 7 : memCvg;
+		kept = (kept & 8) != 0 ? 7 : kept & 7;
+		color.a = float(kept * 32 + 16) / 255.0;
+		return;
+	}
+	if (!coverOn && cycleType < 2) {
 		// rdp.c shadePixel with the image's pixel. The first of two cycles blends, and the last one blends
 		// with force blend (except at full alpha with the pixel's alpha and 1 - A). Then come the dither
 		// and the cut to 5 bits.
@@ -541,6 +736,8 @@ void main() {
 		color = combined;
 	}
 	if (ditherOn && dithered) color.rgb = dither(color.rgb, ditherMatrix(modes), image16);
-	// Alpha in the image marks the pixels drawn, and blending adds the pixel's.
+	// Alpha in the image marks the pixels drawn, and blending adds the pixel's. With the coverage model a
+	// copy keeps its texel's alpha as coverage, as the RDP writes it.
 	if ((modes & 0x1000000u) == 0u && (modes & (0x20000000u | 0x40000000u)) != 0x20000000u) color.a = 1.0;
+	if (coverOn) color.a = float((int(e8(combined.a)) >> 5) * 32 + 16) / 255.0;
 }

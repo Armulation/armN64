@@ -32,7 +32,7 @@
 
 // LEVELS: the tiles a primitive's texels can come from (the level of detail picks up to eight), each
 // at its own binding. PROGRAMS: how many combine-mode keys are kept (gfx keeps their pipelines).
-enum { LEVELS = 8, TARGETS = 8, TARGET_ROWS = 480, PROGRAMS = 1024, TEXTURES = 1024, TEXTURE_BUCKETS = 2048, BATCH_VERTICES = 1 << 16, VERTEX_FLOATS = 11 };
+enum { LEVELS = 8, TARGETS = 8, TARGET_ROWS = 480, PROGRAMS = 1024, TEXTURES = 1024, TEXTURE_BUCKETS = 2048, BATCH_VERTICES = 1 << 16, VERTEX_FLOATS = 19 };
 
 // The combiner's bindings (draw.frag). The tiles' textures are 0 to 7, followed by its uniforms and the
 // image it reads with FETCH.
@@ -73,8 +73,9 @@ struct ProgramKey {
 	// The level of detail: worked out (bit 0), picking the tiles (1), sharpen (2), detail (3), the
 	// primitive's levels (4-6) and the least (8-12).
 	uint32_t lod;
-	// The alpha dither (other modes bits 36-37, 3 none) where the shader blends.
-	uint32_t alphaDither;
+	// Bits 0-1 hold the alpha dither when the shader blends (other modes bits 36-37, 3 for none). The
+	// coverage model's modes (CVG_*) start at bit 4.
+	uint32_t flags;
 	// The alpha compare against noise (other modes bit 1), not the blend color's alpha.
 	bool compareNoise;
 };
@@ -126,6 +127,8 @@ struct DrawState {
 	// Memory as P: 1 with a per-pixel A, 2 with a constant one (blendConstant).
 	int memoryFirst;
 	float blendConstant;
+	// The scissor's left and right for the coverage (DrawUniforms.cover).
+	int32_t cover[2];
 };
 
 // draw.frag's uniforms (its Draw block, std140). Each level's tile addressing takes three entries in tile
@@ -138,6 +141,9 @@ struct DrawUniforms {
 	int32_t persp, scale;
 	int32_t tile[3 * LEVELS][4];
 	int32_t image[LEVELS][4];
+	// The scissor's left and right edges for the coverage (CVG_MASK), in eighths of the RDP's pixels
+	// times 4096 times the scale, the same units as draw.frag's samples.
+	int32_t cover[4];
 };
 
 struct Glr {
@@ -249,6 +255,15 @@ struct Glr {
 	bool depthClear;
 	// The shader reads the image (framebuffer fetch) and blends as the RDP does.
 	bool fetch;
+	// The RDP's coverage, used with FETCH at the native scale, or at any scale with N64_GL_COVERAGE=1. It
+	// is kept in the image's alpha (COVER_DRAWN), and each triangle's samples are worked out from its
+	// edges (draw.frag coverage). Antialiased edges are drawn wherever any sample is in and blended as
+	// the RDP does.
+	bool cover;
+	// The primitive's edges for its vertices (coverEdges; all zero except the shift for rectangles), and
+	// the depth slope of the last triangle, which the RDP's rectangles keep.
+	int32_t edge[8];
+	int lastDz;
 	// The HLE's corners for triangles it has sent and the RDP hasn't reached yet (a ring).
 	struct GlrCorners* queue;
 	uint32_t queueRead, queueWrite;
@@ -370,6 +385,15 @@ enum {
 	MODE_NOISE = 1u << 31,
 };
 
+// The coverage model's modes, from bit 4 of ProgramKey.flags and of draw.frag's FLAGS. CVG_ON turns it on
+// (with FETCH the image's alpha keeps the coverage). CVG_MASK takes a triangle's samples from its edges,
+// while a rectangle covers all eight. The rest are antialiasing, cvg_dest (2 bits), color on coverage,
+// image read, force blend, coverage times alpha and alpha as coverage.
+enum {
+	CVG_ON = 1 << 4, CVG_MASK = 2 << 4, CVG_AA = 4 << 4, CVG_DEST = 8 << 4, CVG_COLOR_ON = 32 << 4, CVG_IMAGE_READ = 64 << 4, CVG_FORCE_BLEND = 128 << 4,
+	CVG_TIMES_ALPHA = 256 << 4, CVG_ALPHA = 512 << 4,
+};
+
 // Whether the cycle the RDP runs first (the second-cycle equation in one-cycle mode) reads COMBINED,
 // which there is the previous pixel's output.
 static bool readsCombined(uint64_t c, int cycleType) {
@@ -396,13 +420,15 @@ static GfxProgram* drawProgram(struct Glr* g, uint32_t modes, bool any) {
 }
 
 // The vertex layout (vertex()'s floats): the position, depth and 1/w, then the shade, the texture
-// coordinates and the primitive's number.
+// coordinates, the primitive's number and its edges (coverEdges).
 static void vertexState(struct GfxState* s) {
 	s->stride = VERTEX_FLOATS * 4;
 	s->attributes[0] = (struct GfxVertexAttribute) { GFX_FLOAT4, 0, 0 };
 	s->attributes[1] = (struct GfxVertexAttribute) { GFX_FLOAT4, 1, 16 };
 	s->attributes[2] = (struct GfxVertexAttribute) { GFX_FLOAT2, 2, 32 };
 	s->attributes[3] = (struct GfxVertexAttribute) { GFX_UINT, 3, 40 };
+	s->attributes[4] = (struct GfxVertexAttribute) { GFX_INT4, 4, 44 };
+	s->attributes[5] = (struct GfxVertexAttribute) { GFX_INT4, 5, 60 };
 }
 
 // Whether a key's blender in the shader (with FETCH) reads the image's pixel, that is, uses memory as P
@@ -410,10 +436,13 @@ static void vertexState(struct GfxState* s) {
 // pipelines are made without rasterization order, which on a tiler drawing straight to memory makes each
 // primitive wait for the ones it overlaps. On Turnip at 2x, OoT ran much slower that way than without
 // fetch.
-static bool readsMemory(uint32_t modes) {
+// With the coverage model, image read reads the image's coverage, and memory is read as M where an
+// antialiased edge blends or color on coverage writes it.
+static bool readsMemory(uint32_t modes, uint32_t flags) {
 	int const cycleType = (int) (modes & MODE_CYCLE), first = (int) (modes >> 8) & 0xFF, last = (int) (modes >> 16) & 0xFF;
-	bool const blends = modes & (MODE_BLEND | MODE_BLEND_COLOR | MODE_BLEND_MEMORY_FIRST);
-	return cycleType < 2 && ((cycleType == 1 && ((first & 3) == 1 || ((first >> 4) & 3) == 1)) || (last & 3) == 1 || (blends && ((last >> 4) & 3) == 1));
+	bool const blends = (modes & (MODE_BLEND | MODE_BLEND_COLOR | MODE_BLEND_MEMORY_FIRST)) || (flags & (CVG_AA | CVG_COLOR_ON));
+	return cycleType < 2 && ((cycleType == 1 && ((first & 3) == 1 || ((first >> 4) & 3) == 1)) || (last & 3) == 1 || (blends && ((last >> 4) & 3) == 1) ||
+	                         (flags & CVG_IMAGE_READ));
 }
 
 // The layout the targets' passes draw into, for making pipelines ahead of time.
@@ -433,7 +462,7 @@ static void keyState(const struct Glr* g, const struct Program* pr, struct GfxSt
 	}
 	memcpy(s->specs, pr->specs, sizeof pr->specs);
 	s->specs[5] = g->variant;
-	s->noFetch = !readsMemory(pr->key.modes);
+	s->noFetch = !readsMemory(pr->key.modes, pr->key.flags);
 }
 
 // Returns a key's program, making it the first time. Its pipeline is requested in the background, and the
@@ -442,7 +471,7 @@ static void keyState(const struct Glr* g, const struct Program* pr, struct GfxSt
 static struct Program* program(struct Glr* g, struct ProgramKey key) {
 	for (int i = 0; i < g->programCount; ++i) {
 		struct Program* pr = &g->programs[i];
-		if (pr->key.combine == key.combine && pr->key.modes == key.modes && pr->key.lod == key.lod && pr->key.alphaDither == key.alphaDither &&
+		if (pr->key.combine == key.combine && pr->key.modes == key.modes && pr->key.lod == key.lod && pr->key.flags == key.flags &&
 		    pr->key.compareNoise == key.compareNoise) {
 			return pr;
 		}
@@ -453,14 +482,14 @@ static struct Program* program(struct Glr* g, struct ProgramKey key) {
 	struct Program* pr = &g->programs[g->programCount++];
 	pr->key = key;
 	pr->specs[0] = (uint32_t) (key.combine >> 32), pr->specs[1] = (uint32_t) key.combine, pr->specs[2] = key.modes, pr->specs[3] = key.lod;
-	pr->specs[4] = (uint32_t) readsCombined(key.combine, (int) (key.modes & MODE_CYCLE)) | (key.alphaDither & 3) << 1 | (key.compareNoise ? 8u : 0u);
+	pr->specs[4] = (uint32_t) readsCombined(key.combine, (int) (key.modes & MODE_CYCLE)) | (key.flags & 3) << 1 | (key.compareNoise ? 8u : 0u) | (key.flags & ~15u);
 	struct GfxState s;
 	keyState(g, pr, &s);
 	gfxPrepare(g->device, drawProgram(g, key.modes, false), &s, &targetLayout);
 	if (!g->preloading && g->keysPath[0]) {
 		FILE* f = fopen(g->keysPath, "a");
 		if (f) {
-			fprintf(f, "%016llx %08x %08x %08x %d\n", (unsigned long long) key.combine, key.modes, key.lod, key.alphaDither, key.compareNoise);
+			fprintf(f, "%016llx %08x %08x %08x %d\n", (unsigned long long) key.combine, key.modes, key.lod, key.flags, key.compareNoise);
 			fclose(f);
 		}
 	}
@@ -472,20 +501,29 @@ static struct Program* program(struct Glr* g, struct ProgramKey key) {
 static void writePixels(struct N64* n, struct Target* t, int from, int to);
 static void storePixels(struct N64* n, struct Target* t, int from, int to, const uint32_t* image);
 
-// The RDRAM pixels of rows from to to - 1, into the texture, with alpha 0: drawing sets it, and only
-// pixels with it go back.
+// The image's alpha with the coverage model. The coverage sits in the top 3 bits (where the RDP reads it
+// in a 32-bit pixel), and COVER_DRAWN (16) is set where the GPU drew the pixel, so it goes back to RDRAM
+// with that coverage. A pixel loaded from RDRAM has 0 there. Without the coverage model, alpha only marks
+// the pixels drawn, with 1 for those keeping RDRAM's coverage (markSaved).
+enum { COVER_DRAWN = 16 };
+
+// Loads RDRAM's pixels for rows from to to - 1 into the texture, marked as not drawn (alpha 0, or just
+// the coverage with the coverage model). Drawing marks a pixel, and only marked pixels go back.
 static void loadPixels(struct N64* n, struct Glr* g, struct Target* t, int from, int to) {
 	n->stats.glTargetRows += (uint64_t) (to - from);
 	uint32_t* out = g->image;
 	int const first = from;
-	// 16-bit pixels not wrapping past RDRAM's end: in one run.
+	bool const cover = g->cover;
+	// 16-bit pixels that don't wrap past RDRAM's end are done in one run. The coverage is the alpha bit
+	// above the two hidden bits.
 	uint32_t const start = t->addr + (uint32_t) from * t->width * 2, count = (uint32_t) (to - from) * t->width;
 	if (t->size == 2 && !(t->addr & 1) && start + count * 2 <= RDRAM_SIZE && start >= t->addr) {
 		const uint8_t* src = &n->rdram[start];
+		const uint8_t* hidden = &n->hidden[start >> 1];
 		for (uint32_t k = 0; k < count; ++k) {
 			uint32_t const v = (uint32_t) src[2 * k] << 8 | src[2 * k + 1];
 			uint32_t const r = (v >> 11) & 31, gr = (v >> 6) & 31, b = (v >> 1) & 31;
-			out[k] = (r << 3 | r >> 2) | (gr << 3 | gr >> 2) << 8 | (b << 3 | b >> 2) << 16;
+			out[k] = (r << 3 | r >> 2) | (gr << 3 | gr >> 2) << 8 | (b << 3 | b >> 2) << 16 | (cover ? ((v & 1) << 2 | (hidden[k] & 3)) << 29 : 0);
 		}
 		from = to;
 	}
@@ -494,15 +532,16 @@ static void loadPixels(struct N64* n, struct Glr* g, struct Target* t, int from,
 			uint32_t i = y * t->width + x, c;
 			if (t->size == 3) {
 				const uint8_t* p = &n->rdram[(t->addr + i * 4) & (RDRAM_SIZE - 4)];
-				c = (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16;
+				c = (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (cover ? (uint32_t) (p[3] & 0xE0) << 24 : 0);
 			} else if (t->size == 2) {
 				uint32_t a = (t->addr + i * 2) & (RDRAM_SIZE - 2);
 				uint16_t v = (uint16_t) (n->rdram[a] << 8 | n->rdram[a + 1]);
 				int r = (v >> 11) & 31, gr = (v >> 6) & 31, b = (v >> 1) & 31;
-				c = (uint32_t) (r << 3 | r >> 2) | (uint32_t) (gr << 3 | gr >> 2) << 8 | (uint32_t) (b << 3 | b >> 2) << 16;
+				c = (uint32_t) (r << 3 | r >> 2) | (uint32_t) (gr << 3 | gr >> 2) << 8 | (uint32_t) (b << 3 | b >> 2) << 16 |
+				    (cover ? (uint32_t) ((v & 1) << 2 | (n->hidden[a >> 1] & 3)) << 29 : 0);
 			} else {
 				uint8_t v = n->rdram[(t->addr + i) & (RDRAM_SIZE - 1)];
-				c = v | (uint32_t) v << 8 | (uint32_t) v << 16;
+				c = v | (uint32_t) v << 8 | (uint32_t) v << 16 | (cover ? 0xE0000000u : 0);
 			}
 			out[(y - first) * t->width + x] = c;
 		}
@@ -774,10 +813,35 @@ static void writePixels(struct N64* n, struct Target* t, int from, int to) {
 }
 
 // Rows from to to - 1 of what the GPU drew (image, bottom row first) into RDRAM, as the RDP would store
-// them (16-bit pixels fully covered).
+// them: 16-bit pixels fully covered, or with the coverage model, the coverage the GPU kept.
 static void storePixels(struct N64* n, struct Target* t, int from, int to, const uint32_t* image) {
 	// 16-bit pixels not wrapping past RDRAM's end: in one run.
 	uint32_t const start = t->addr + (uint32_t) from * t->width * 2, count = (uint32_t) (to - from) * t->width;
+	if (n->glr->cover) {
+		// With the coverage model the drawn pixels go back with their coverage: the alpha bit of a 16-bit
+		// pixel above its two hidden bits, or the top 3 bits of a 32-bit pixel's alpha.
+		for (int y = from; y < to; ++y) {
+			for (uint32_t x = 0; x < t->width; ++x) {
+				uint32_t const c = image[(y - from) * t->width + x], i = y * t->width + x, cvg = c >> 29;
+				if (!(c & (uint32_t) COVER_DRAWN << 24)) {
+					continue;
+				}
+				int const r = c & 255, gr = (c >> 8) & 255, b = (c >> 16) & 255;
+				if (t->size == 3) {
+					uint8_t* p = &n->rdram[(t->addr + i * 4) & (RDRAM_SIZE - 4)];
+					p[0] = (uint8_t) r, p[1] = (uint8_t) gr, p[2] = (uint8_t) b, p[3] = (uint8_t) (cvg << 5);
+				} else if (t->size == 2) {
+					uint32_t a = (t->addr + i * 2) & (RDRAM_SIZE - 2);
+					uint16_t v = (uint16_t) ((r >> 3) << 11 | (gr >> 3) << 6 | (b >> 3) << 1 | cvg >> 2);
+					n->rdram[a] = (uint8_t) (v >> 8), n->rdram[a + 1] = (uint8_t) v;
+					n->hidden[a >> 1] = (uint8_t) (cvg & 3);
+				} else {
+					n->rdram[(t->addr + i) & (RDRAM_SIZE - 1)] = (uint8_t) r;
+				}
+			}
+		}
+		return;
+	}
 	if (t->size == 2 && !(t->addr & 1) && start + count * 2 <= RDRAM_SIZE && start >= t->addr) {
 		uint8_t* dst = &n->rdram[start];
 		uint8_t* hidden = &n->hidden[start >> 1];
@@ -1056,6 +1120,7 @@ static void flushBatch(struct N64* n, struct Glr* g) {
 	memcpy(u->k, s->k, sizeof u->k);
 	u->primLod = s->primLod, u->primDepth = s->primDepth;
 	u->persp = s->persp, u->scale = k;
+	u->cover[0] = s->cover[0], u->cover[1] = s->cover[1];
 	for (int l = 0; l < LEVELS; ++l) {
 		if (s->texture[l]) {
 			memcpy(u->tile[3 * l], s->tile[l], sizeof s->tile[l]);
@@ -1091,7 +1156,7 @@ static void flushBatch(struct N64* n, struct Glr* g) {
 	if (p) {
 		memcpy(st.specs, p->specs, sizeof p->specs);
 		st.specs[5] = g->variant;
-		st.noFetch = !readsMemory(p->key.modes);
+		st.noFetch = !readsMemory(p->key.modes, p->key.flags);
 		program = drawProgram(g, p->key.modes, false);
 		if (!g->wait && !gfxPrepared(d, program, &st, &targetLayout)) {
 			gfxPrepare(d, program, &st, &targetLayout);
@@ -1159,13 +1224,14 @@ static void flushBatch(struct N64* n, struct Glr* g) {
 static bool drawRows(struct N64* n, struct Glr* g, struct RDP* r, int rows, int y0, int y1);
 
 // depth: 0 none, 1 the primitive's depth or its corners', 2 the primitive's (rectangles).
-static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured, bool shaded, int depth, int tile, bool persp,
+// mask: the primitive is a triangle whose edges decide its samples (otherwise all samples are in).
+static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured, bool shaded, int depth, int tile, bool persp, bool mask,
                       int y0, int y1) {
 	if (r->colorSize < 1) {
 		return false;
 	}
 	// No command but primitives since the last: the same state.
-	int primitive = textured | shaded << 1 | (depth != 0) << 2 | tile << 3 | persp << 6 | r->maxLevel << 7 | (depth == 2) << 10;
+	int primitive = textured | shaded << 1 | (depth != 0) << 2 | tile << 3 | persp << 6 | r->maxLevel << 7 | (depth == 2) << 10 | mask << 11;
 	if (g->fastValid && g->stateSet && g->fastGen == r->stateGen && g->fastKey == primitive &&
 	    (y1 < g->fastRows ? y1 : g->fastRows) <= g->state.target->loadedRows) {
 		return drawRows(n, g, r, g->fastRows, y0, y1);
@@ -1220,14 +1286,28 @@ static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured
 	if (depth && (r->zPrim || depth == 2) && !g->depthImage) {
 		modes |= MODE_PRIM_DEPTH;
 	}
-	// Coverage times alpha, with antialiasing or with colour only where the coverage wraps (over a
-	// pixel already fully covered): none left, nothing written (Conker's iris).
-	if (r->cvgTimesAlpha && (r->antialias || r->colorOnCvg)) {
-		modes |= MODE_CVG_ALPHA;
-	}
-	// With coverage times alpha too the alpha stays (the VI's antialiasing is what smooths those edges).
-	if (r->cvgAlpha && !r->cvgTimesAlpha) {
-		modes |= MODE_ALPHA_CVG;
+	// The coverage model. Cycle types 0 and 1 follow the RDP's rules, and copies keep their texels' alpha
+	// as coverage.
+	uint32_t cover = 0;
+	if (g->cover && cycleType < 3) {
+		cover = CVG_ON;
+		if (cycleType < 2) {
+			cover |= (mask ? CVG_MASK : 0) | (r->antialias ? CVG_AA : 0) | (uint32_t) r->cvgDest * CVG_DEST | (r->colorOnCvg ? CVG_COLOR_ON : 0) |
+			         (r->imageRead ? CVG_IMAGE_READ : 0) | (r->forceBlend ? CVG_FORCE_BLEND : 0) | (r->cvgTimesAlpha ? CVG_TIMES_ALPHA : 0) |
+			         (r->cvgAlpha ? CVG_ALPHA : 0);
+		}
+	} else {
+		// With coverage times alpha and either antialiasing or colour only where the coverage wraps (over
+		// a pixel already fully covered), a pixel with no coverage left gets nothing written (Conker's
+		// iris).
+		if (r->cvgTimesAlpha && (r->antialias || r->colorOnCvg)) {
+			modes |= MODE_CVG_ALPHA;
+		}
+		// With coverage times alpha as well the alpha stays, because the VI's antialiasing smooths those
+		// edges.
+		if (r->cvgAlpha && !r->cvgTimesAlpha) {
+			modes |= MODE_ALPHA_CVG;
+		}
 	}
 	// The level of detail where the combiner reads its fraction or it picks the tiles.
 	uint64_t m = r->otherModes, cmb = r->combine;
@@ -1237,12 +1317,15 @@ static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured
 	                   ? 1 | (lodTiles ? 2 : 0) | (uint32_t) ((m >> 49) & 1) << 2 | (uint32_t) ((m >> 50) & 1) << 3 | (uint32_t) r->maxLevel << 4 |
 	                         (uint32_t) (r->minLevel & 31) << 8
 	                   : 0;
-	struct ProgramKey key = { cycleType < 2 ? r->combine : 0, modes, lod, g->fetch && cycleType < 2 && !r->cvgAlpha ? (uint32_t) r->ditherAlpha : 3,
-	                          r->alphaCompare && cycleType < 2 && ((r->otherModes >> 1) & 1) };
+	// The alpha dither applies when the shader blends and alpha isn't the coverage, or with the coverage
+	// model when a blender cycle takes the shade's alpha, which it dithers too.
+	bool const shadeAlpha = last[1] == 2 || (cycleType == 1 && first[1] == 2);
+	uint32_t const alphaDither = g->fetch && cycleType < 2 && (!r->cvgAlpha || (cover && shadeAlpha)) ? (uint32_t) r->ditherAlpha : 3;
+	struct ProgramKey key = { cycleType < 2 ? r->combine : 0, modes, lod, alphaDither | cover, r->alphaCompare && cycleType < 2 && ((r->otherModes >> 1) & 1) };
 	// NULL when the renderer already keeps as many keys as it can. The program for any key draws it then.
 	s.program = program(g, key);
 	uint32_t const k[4] = { (uint32_t) (key.combine >> 32), (uint32_t) key.combine, key.modes, key.lod };
-	uint32_t const f[4] = { readsCombined(key.combine, cycleType), key.alphaDither, key.compareNoise, 0 };
+	uint32_t const f[4] = { readsCombined(key.combine, cycleType), key.flags & 3, key.compareNoise, key.flags >> 4 };
 	memcpy(s.anyKey, k, sizeof(k));
 	memcpy(s.anyFlags, f, sizeof(f));
 	if (textured) {
@@ -1284,7 +1367,12 @@ static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured
 		s.memoryFirst = 0;
 	}
 	s.persp = persp;
-	s.coverageSave = ((r->otherModes >> 8) & 3) == 3 && !s.depthOnly && !s.decal;
+	s.coverageSave = ((r->otherModes >> 8) & 3) == 3 && !s.depthOnly && !s.decal && !g->cover;
+	// The scissor in eighths of a pixel for the samples, at the target's scale and times 4096 like
+	// draw.frag's edges.
+	if (mask && g->cover) {
+		s.cover[0] = (int32_t) (r->scissorX0 << 1) * s.target->scale * 4096, s.cover[1] = (int32_t) (r->scissorX1 << 1) * s.target->scale * 4096;
+	}
 	s.scissor[0] = r->scissorX0 >> 2, s.scissor[1] = r->scissorY0 >> 2;
 	s.scissor[2] = (r->scissorX1 + 3) >> 2, s.scissor[3] = rows;
 	if (s.scissor[2] <= s.scissor[0] || s.scissor[3] <= s.scissor[1]) {
@@ -1331,6 +1419,139 @@ static void vertex(struct Glr* g, float x, float y, float z, float invW, const f
 	v[4] = rgba[0], v[5] = rgba[1], v[6] = rgba[2], v[7] = rgba[3];
 	v[8] = s, v[9] = t;
 	memcpy(&v[10], &g->seq, 4);
+	memcpy(&v[11], g->edge, sizeof g->edge);
+}
+
+static int32_t signedBits(uint32_t v, int bits) {
+	return (int32_t) (v << (32 - bits)) >> (32 - bits);
+}
+
+// The blender's shift of memory alpha as B (rdp.c shadePixel's blShiftB; A's is 0) for a primitive with
+// depth slope dz. With depth compared, the image's slope is taken to be the primitive's own because the
+// GPU's depth doesn't keep one, and then neither is shifted.
+static int blendShift(const struct RDP* r, int dz) {
+	int const enc = rdpDzEncode(r->zPrim ? r->primDz : dz);
+	return r->zAddr && r->zCompare ? 0 : enc < 11 ? 4 : 15 - enc;
+}
+
+// Works out a triangle's edges for draw.frag's coverage (rdp.c span) from its command's first words, at
+// the target's scale k. On sub-line j of a GPU pixel row y (4 y + j, counted at k times the RDP's quarter
+// lines), each edge lies at A + (4 y + j) D, in 2^-15 of a GPU pixel, wrapping as the RDP's arithmetic
+// does. A and D are in edge 0 and 1 for the major edge, 2 and 3 for the minor edge and 4 and 5 for the
+// low edge. Edge 6 holds the first sub-line the triangle and the scissor share, with the one past the
+// last from bit 16. Edge 7 holds the low edge's first sub-line, which edge is left (bit 16) and the
+// blender's shift (from bit 17).
+static void coverEdges(struct Glr* g, const struct RDP* r, const uint64_t* w, int dz, int k) {
+	int32_t const yl = signedBits((uint32_t) (w[0] >> 32) & 0x3FFF, 14), ym = signedBits((uint32_t) (w[0] >> 16) & 0x3FFF, 14);
+	int32_t const yh = signedBits((uint32_t) w[0] & 0x3FFF, 14);
+	uint32_t x0[3], dx[3];
+	for (int e = 0; e < 3; ++e) {
+		uint64_t const word = w[e == 0 ? 2 : e == 1 ? 3 : 1];
+		x0[e] = (uint32_t) (signedBits((uint32_t) (word >> 32), 28) >> 1);
+		dx[e] = (uint32_t) (signedBits((uint32_t) word >> 2, 28) >> 1);
+	}
+	uint32_t const K = (uint32_t) k, top = (uint32_t) (yh & ~3);
+	g->edge[0] = (int32_t) (K * x0[0] - K * top * dx[0]), g->edge[1] = (int32_t) dx[0];
+	g->edge[2] = (int32_t) (K * x0[1] - K * top * dx[1]), g->edge[3] = (int32_t) dx[1];
+	g->edge[4] = (int32_t) (K * x0[2] - K * (uint32_t) ym * dx[2]), g->edge[5] = (int32_t) dx[2];
+	int32_t const lo = yh > r->scissorY0 ? yh : r->scissorY0, hi = yl < r->scissorY1 ? yl : r->scissorY1;
+	int32_t const first = lo * k, past = hi > lo ? hi * k : first, middle = ym * k < 0 ? 0 : ym * k > 0xFFFF ? 0xFFFF : ym * k;
+	g->edge[6] = first | past << 16;
+	g->edge[7] = middle | (int32_t) ((w[0] >> 55) & 1) << 16 | blendShift(r, dz) << 17;
+}
+
+// The RDP's outline of a triangle as its sub-lines see it (its edges come from the command's first
+// words), grown by how far a GPU pixel's samples reach and by eps in every direction. The samples lie
+// right of and below the pixel's top-left corner, up to three quarters of the pixel away (s). Once grown,
+// the outline holds the top-left corner of any pixel with a sample inside, and that corner is where
+// triangle() has the GPU test the pixel. Returns up to 12 points (each edge moved out, long spikes cut
+// off), or 0 for none.
+static int coverOutline(const uint64_t* w, float s, float eps, float out[12][2]) {
+	#define FIX(v) ((float) (int32_t) (v) / 65536.0f)
+	float const y1 = (float) signedBits((uint32_t) w[0] & 0x3FFF, 14) / 4, y3 = (float) signedBits((uint32_t) (w[0] >> 32) & 0x3FFF, 14) / 4;
+	float const ym = (float) signedBits((uint32_t) (w[0] >> 16) & 0x3FFF, 14) / 4, y2 = ym < y1 ? y1 : ym > y3 ? y3 : ym;
+	if (!(y3 > y1)) {
+		return 0;
+	}
+	float const xl = FIX(w[1] >> 32), isl = FIX(w[1]), xh = FIX(w[2] >> 32), ish = FIX(w[2]), xm = FIX(w[3] >> 32), ism = FIX(w[3]);
+	#undef FIX
+	// The major edge from the top row, the minor edge down to the middle, and the low edge from there.
+	float const top = floorf(y1);
+	float const p[6][2] = { { xh + (y1 - top) * ish, y1 }, { xm + (y1 - top) * ism, y1 }, { xm + (y2 - top) * ism, y2 },
+		                    { xl + (y2 - ym) * isl, y2 },  { xl + (y3 - ym) * isl, y3 }, { xh + (y3 - top) * ish, y3 } };
+	// Their convex hull, counterclockwise (x right, y up, positive area), by Andrew's monotone chain.
+	int order[6] = { 0, 1, 2, 3, 4, 5 };
+	for (int i = 1; i < 6; ++i) {
+		for (int j = i; j > 0 && (p[order[j]][0] < p[order[j - 1]][0] || (p[order[j]][0] == p[order[j - 1]][0] && p[order[j]][1] < p[order[j - 1]][1])); --j) {
+			int const t = order[j];
+			order[j] = order[j - 1], order[j - 1] = t;
+		}
+	}
+	float hull[12][2];
+	int count = 0;
+	for (int pass = 0; pass < 2; ++pass) {
+		int const start = count;
+		for (int k = 0; k < 6; ++k) {
+			const float* q = p[order[pass ? 5 - k : k]];
+			while (count >= start + 2 &&
+			       (hull[count - 1][0] - hull[count - 2][0]) * (q[1] - hull[count - 2][1]) - (hull[count - 1][1] - hull[count - 2][1]) * (q[0] - hull[count - 2][0]) <= 0) {
+				--count;
+			}
+			hull[count][0] = q[0], hull[count][1] = q[1];
+			++count;
+		}
+		--count;
+	}
+	if (count < 3) {
+		return 0;
+	}
+	// Move each edge out along its normal by the samples' reach, then find where the moved edges meet.
+	float n[12][2], c[12];
+	for (int i = 0; i < count; ++i) {
+		const float* a = hull[i], * b = hull[(i + 1) % count];
+		float const ex = b[0] - a[0], ey = b[1] - a[1], len = sqrtf(ex * ex + ey * ey);
+		n[i][0] = len > 0 ? ey / len : 0, n[i][1] = len > 0 ? -ex / len : 0;
+		c[i] = n[i][0] * a[0] + n[i][1] * a[1] + s * (fmaxf(-n[i][0], 0) + fmaxf(-n[i][1], 0)) + eps;
+	}
+	float grown[12][2];
+	for (int i = 0; i < count; ++i) {
+		int const prev = (i + count - 1) % count;
+		float const det = n[prev][0] * n[i][1] - n[prev][1] * n[i][0];
+		if (fabsf(det) > 1e-4f) {
+			grown[i][0] = (c[prev] * n[i][1] - c[i] * n[prev][1]) / det, grown[i][1] = (n[prev][0] * c[i] - n[i][0] * c[prev]) / det;
+		} else {
+			grown[i][0] = hull[i][0] + n[i][0] * (c[i] - n[i][0] * hull[i][0] - n[i][1] * hull[i][1]);
+			grown[i][1] = hull[i][1] + n[i][1] * (c[i] - n[i][0] * hull[i][0] - n[i][1] * hull[i][1]);
+		}
+	}
+	// Cut off spikes past the grown bounds, one side of the box at a time.
+	float lo[2] = { 1e9f, 1e9f }, hi[2] = { -1e9f, -1e9f };
+	for (int i = 0; i < count; ++i) {
+		for (int a = 0; a < 2; ++a) {
+			lo[a] = fminf(lo[a], hull[i][a]), hi[a] = fmaxf(hi[a], hull[i][a]);
+		}
+	}
+	for (int side = 0; side < 4; ++side) {
+		int const a = side & 1;
+		float const limit = side < 2 ? lo[a] - s - eps : hi[a] + eps;
+		float kept[12][2];
+		int kc = 0;
+		for (int i = 0; i < count && kc < 11; ++i) {
+			const float* u = grown[i], * v = grown[(i + 1) % count];
+			bool const uIn = side < 2 ? u[a] >= limit : u[a] <= limit, vIn = side < 2 ? v[a] >= limit : v[a] <= limit;
+			if (uIn) {
+				kept[kc][0] = u[0], kept[kc][1] = u[1], ++kc;
+			}
+			if (uIn != vIn) {
+				float const t = (limit - u[a]) / (v[a] - u[a]);
+				kept[kc][0] = u[0] + t * (v[0] - u[0]), kept[kc][1] = u[1] + t * (v[1] - u[1]), ++kc;
+			}
+		}
+		memcpy(grown, kept, sizeof kept);
+		count = kc;
+	}
+	memcpy(out, grown, sizeof grown);
+	return count >= 3 ? count : 0;
 }
 
 // A rectangle from (x0, y0) to (x1, y1) in pixels, with texture coordinates at its corners.
@@ -1447,13 +1668,24 @@ static int sealOutline(const struct GlrCorners* q, float d, float out[6][10]) {
 	return count;
 }
 
-// The HLE's triangle from its corners.
-static void triangle(struct N64* n, struct Glr* g, struct RDP* r, const struct GlrCorners* q) {
+// Draws the HLE's triangle from its corners. With the coverage model, an antialiased triangle is drawn
+// over its RDP outline grown by a pixel's samples (coverOutline; draw.frag keeps the pixels with a sample
+// inside), taking its values from the corners' planes. It returns true in that case, meaning the parts of
+// an RDP triangle without the HLE's corners (rawCorners) that come after this one are drawn already.
+static bool triangle(struct N64* n, struct Glr* g, struct RDP* r, const struct GlrCorners* q) {
+	int const scale = g->depthImage && g->stateSet ? g->state.target->scale : scaleFor(g, r->colorWidth);
+	float grown[12][2];
+	int const grownCount = g->cover && r->antialias && r->cycleType < 2 && !g->depthImage
+	                           ? coverOutline(q->edges, 0.75f / (float) scale, 1.0f / (16.0f * (float) scale), grown)
+	                           : 0;
+	float const ex1 = q->v[1][0] - q->v[0][0], ey1 = q->v[1][1] - q->v[0][1], ex2 = q->v[2][0] - q->v[0][0], ey2 = q->v[2][1] - q->v[0][1];
+	float const area = ex1 * ey2 - ex2 * ey1;
+	bool const grow = grownCount && fabsf(area) > 1e-6f;
 	// Opaque ones sealed: one that blends with the image would show twice where they overlap.
 	float outline[6][10];
 	const uint8_t* last = r->blendSel[r->cycleType == 1 ? 1 : 0];
 	bool const blends = r->cycleType < 2 && r->forceBlend && ((last[2] == 1) != (last[0] == 1));
-	int const points = g->seal > 0 && !blends ? sealOutline(q, g->seal, outline) : 0;
+	int const points = g->seal > 0 && !blends && !grow ? sealOutline(q, g->seal, outline) : 0;
 	uint32_t c = q->flags;
 	// Depth from the primitive's needs no depth per corner (NFL Quarterback Club 99's shadows).
 	bool z = (c & 1) || (r->zAddr && r->zPrim), tex = c & 2, shade = c & 4, persp = (c >> 16) & 1;
@@ -1467,13 +1699,17 @@ static void triangle(struct N64* n, struct Glr* g, struct RDP* r, const struct G
 	const float (*v)[10] = points ? (const float (*)[10]) outline : q->v;
 	int const count = points ? points : 3;
 	float top = 1e9f, bottom = -1e9f;
-	for (int k = 0; k < count; ++k) {
-		top = v[k][1] < top ? v[k][1] : top;
-		bottom = v[k][1] > bottom ? v[k][1] : bottom;
+	for (int k = 0; k < (grow ? grownCount : count); ++k) {
+		float const y = grow ? grown[k][1] : v[k][1];
+		top = y < top ? y : top;
+		bottom = y > bottom ? y : bottom;
 	}
 	r->maxLevel = (int) ((c >> 12) & 7);
-	if (!drawState(n, g, r, tex, shade, z, (c >> 8) & 7, persp, (int) floorf(top), (int) ceilf(bottom) + 1)) {
-		return;
+	if (!drawState(n, g, r, tex, shade, z, (c >> 8) & 7, persp, g->cover, (int) floorf(top), (int) ceilf(bottom) + 1)) {
+		return grow;
+	}
+	if (g->cover) {
+		coverEdges(g, r, q->edges, g->lastDz, g->state.target->scale);
 	}
 	// 1/w scaled as the microcodes send it, the corners' largest a half (hle.c triangle).
 	float maxW = fmaxf(q->v[0][3], fmaxf(q->v[1][3], q->v[2][3]));
@@ -1490,8 +1726,32 @@ static void triangle(struct N64* n, struct Glr* g, struct RDP* r, const struct G
 		float const w = persp ? q->v[i][3] * k : 1;
 		stq[i][0] = (fixedTexel ? fixedSt : q->v[i][8]) * w, stq[i][1] = (fixedTexel ? fixedSt : q->v[i][9]) * w, stq[i][2] = w;
 	}
-	float const ex1 = q->v[1][0] - q->v[0][0], ey1 = q->v[1][1] - q->v[0][1], ex2 = q->v[2][0] - q->v[0][0], ey2 = q->v[2][1] - q->v[0][1];
-	float const area = ex1 * ey2 - ex2 * ey1;
+	if (grow) {
+		// Each point takes its values from the corners' planes. Depth and shade come from where the point
+		// is, and S, T and 1/w (as draw.vert interpolates them) from half a GPU pixel on, as below. Depth
+		// is clamped to the GPU's range.
+		for (int t = 1; t + 1 < grownCount; ++t) {
+			int const corner[3] = { 0, t, t + 1 };
+			for (int i = 0; i < 3; ++i) {
+				float const x = grown[corner[i]][0], y = grown[corner[i]][1];
+				float b[2][2];
+				for (int m = 0; m < 2; ++m) {
+					float const px = x + (float) m * d - q->v[0][0], py = y + (float) m * d - q->v[0][1];
+					b[m][0] = (px * ey2 - ex2 * py) / area, b[m][1] = (ex1 * py - px * ey1) / area;
+				}
+				float at[8], tq[3];
+				for (int a = 2; a < 8; ++a) {
+					at[a] = q->v[0][a] + b[0][0] * (q->v[1][a] - q->v[0][a]) + b[0][1] * (q->v[2][a] - q->v[0][a]);
+				}
+				for (int a = 0; a < 3; ++a) {
+					tq[a] = stq[0][a] + b[1][0] * (stq[1][a] - stq[0][a]) + b[1][1] * (stq[2][a] - stq[0][a]);
+				}
+				float const wq = persp ? fmaxf(tq[2], 1e-6f) : 1;
+				vertex(g, x + d, y + d, fminf(fmaxf(at[2], 0), 1), persp ? wq : at[3] * k, &at[4], tq[0] / wq, tq[1] / wq);
+			}
+		}
+		return true;
+	}
 	if (tex && fabsf(area) > 1e-6f) {
 		// d times the sum of the plane's slopes along x and y.
 		for (int a = 0; a < 3; ++a) {
@@ -1509,6 +1769,7 @@ static void triangle(struct N64* n, struct Glr* g, struct RDP* r, const struct G
 			vertex(g, c[0] + d, c[1] + d, c[2], persp ? wMoved : c[3] * k, &c[4], s / wMoved, tt / wMoved);
 		}
 	}
+	return false;
 }
 
 // An RDP triangle without the HLE's corners (from a microcode run on the RSP): its outline and the
@@ -1795,6 +2056,13 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	g->seq = r->seq;
 	uint64_t c = w[0];
 	const struct GlrCorners* q = op >= 0x08 && op <= 0x0F ? queued(g, w) : NULL;
+	// The depth slope of a triangle's pixels (the RDP's rectangles keep the last one's), and the coverage
+	// model's edges. A rectangle's pixels are all in, so none of its sub-lines' edges are used.
+	if (op >= 0x08 && op <= 0x0F) {
+		g->lastDz = rdpTriangleDz(w, op);
+	}
+	memset(g->edge, 0, sizeof g->edge);
+	g->edge[7] = blendShift(r, g->lastDz) << 17;
 	// A depth image no draw has used for a few fields drawn at another width (a high-resolution
 	// picture where the depth image was): a color image now, until depth is used there again.
 	if (r->colorAddr == r->zAddr && r->cycleType != 3) {
@@ -1845,8 +2113,24 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	if (op >= 0x08 && op <= 0x0F) {
 		struct GlrCorners raw[4];
 		int const count = rawCorners(r, w, op, raw);
+		// An outline grown for the coverage takes its values from the largest part's planes, because a
+		// sliver's planes would be far off across the rest.
+		int largest = 0;
+		float most = 0;
 		for (int i = 0; i < count; ++i) {
-			triangle(n, g, r, &raw[i]);
+			const float (*v)[10] = raw[i].v;
+			float const area = fabsf((v[1][0] - v[0][0]) * (v[2][1] - v[0][1]) - (v[2][0] - v[0][0]) * (v[1][1] - v[0][1]));
+			largest = area > most ? i : largest, most = area > most ? area : most;
+		}
+		// Otherwise the parts are drawn in order, and they overlap where the outline isn't convex. When
+		// the largest part's outline couldn't grow, that part is drawn already.
+		bool const grows = count && g->cover && r->antialias && r->cycleType < 2;
+		if (!grows || !triangle(n, g, r, &raw[largest])) {
+			for (int i = 0; i < count; ++i) {
+				if (!grows || i != largest) {
+					triangle(n, g, r, &raw[i]);
+				}
+			}
 		}
 		return;
 	}
@@ -1879,7 +2163,7 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 		if (r->cycleType == 3) {
 			// Fill: the color image filled.
 			int rows = (y1 >> 2) + 1;
-			if (!drawState(n, g, r, false, false, false, 0, false, y0 >> 2, rows)) {
+			if (!drawState(n, g, r, false, false, false, 0, false, false, y0 >> 2, rows)) {
 				return;
 			}
 			flushBatch(n, g);
@@ -1894,9 +2178,13 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 			}
 			int const k = g->state.target->scale;
 			uint32_t f = r->fillColor, v = f >> 16;
+			// With the coverage model, alpha holds the fill's coverage: the alpha bit of a 16-bit fill
+			// with the hidden bits set the same, or the top alpha bits of a 32-bit one.
+			uint32_t const cvg = r->colorSize == 3 ? (f & 0xFF) >> 5 : v & 1 ? 7 : 0;
 			float const color[4] = { r->colorSize == 3 ? (f >> 24) / 255.0f : ((v >> 11) & 31) / 31.0f,
 				                     r->colorSize == 3 ? ((f >> 16) & 255) / 255.0f : ((v >> 6) & 31) / 31.0f,
-				                     r->colorSize == 3 ? ((f >> 8) & 255) / 255.0f : ((v >> 1) & 31) / 31.0f, 1.0f };
+				                     r->colorSize == 3 ? ((f >> 8) & 255) / 255.0f : ((v >> 1) & 31) / 31.0f,
+				                     g->cover ? (float) (cvg << 5 | COVER_DRAWN) / 255.0f : 1.0f };
 			gfxClearRect(g->device, 0, sx0 * k, sy0 * k, (sx1 - sx0) * k, (sy1 - sy0) * k, color);
 			return;
 		}
@@ -1906,7 +2194,7 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 		// and bottom edges, in whole pixels at any scale.
 		int cx0, cy0, px0, py0, px1, py1;
 		rdpRectBounds(r, c, &cx0, &cy0, &px0, &py0, &px1, &py1);
-		if (px1 < px0 || py1 < py0 || !drawState(n, g, r, false, false, r->zAddr ? 2 : 0, 0, false, py0, py1 + 1)) {
+		if (px1 < px0 || py1 < py0 || !drawState(n, g, r, false, false, r->zAddr ? 2 : 0, 0, false, false, py0, py1 + 1)) {
 			return;
 		}
 		static const float zero[2] = { 0, 0 };
@@ -1935,7 +2223,7 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	const float* along = flip ? ay : ax, * across = flip ? ax : ay;
 	float ss[2] = { s0 + along[0] * dsdx, s0 + along[1] * dsdx }, ts[2] = { t0 + across[0] * dtdy, t0 + across[1] * dtdy };
 	r->maxLevel = 0;
-	if (!drawState(n, g, r, true, false, r->zAddr ? 2 : 0, tile, false, y0, y1 + 1)) {
+	if (!drawState(n, g, r, true, false, r->zAddr ? 2 : 0, tile, false, false, y0, y1 + 1)) {
 		return;
 	}
 	rectangle(g, (float) x0, (float) y0, (float) (x1 + 1), (float) (y1 + 1), (float) r->primZ / 0x3FFFF, ss, ts, flip);
@@ -2415,6 +2703,12 @@ struct Glr* glrCreate(struct N64* n) {
 	g->seal = seal && *seal == '1' ? 0.5f : 0;
 	const char* fetch = settingOf(n, "N64_GL_FETCH");
 	g->fetch = caps->framebufferFetch && !(fetch && *fetch == '0');
+	// The coverage model is on by default at the native scale, where it matches the RDP exactly and costs
+	// little, since the emulation thread is what limits the speed there. At larger scales it is the RDP's
+	// coverage as if it drew at that scale, and Adreno takes much longer for OoT's pictures.
+	// N64_GL_COVERAGE=1 turns it on at any scale, and 0 turns it off.
+	const char* coverage = settingOf(n, "N64_GL_COVERAGE");
+	g->cover = g->fetch && (coverage && *coverage ? *coverage != '0' : g->scale == 1);
 	const char* msaa = settingOf(n, "N64_GL_MSAA");
 	if (msaa && atoi(msaa) > 1) {
 		fprintf(stderr, "GPU renderer: no multisampling yet (N64_GL_MSAA)\n");
@@ -2464,7 +2758,7 @@ struct Glr* glrCreate(struct N64* n) {
 		n->rdpGl = false;
 		return NULL;
 	}
-	fprintf(stderr, "GPU renderer on %s%s\n", caps->renderer, g->fetch ? " (blending in the shader)" : "");
+	fprintf(stderr, "GPU renderer on %s%s%s\n", caps->renderer, g->fetch ? " (blending in the shader)" : "", g->cover ? " (coverage)" : "");
 	// Make the pipeline for the program for any key first, in the background.
 	struct GfxState any = { 0 };
 	vertexState(&any);
@@ -2478,9 +2772,9 @@ struct Glr* glrCreate(struct N64* n) {
 		snprintf(g->keysPath, sizeof(g->keysPath), "%s/%08x%08x.keys", glesCacheDirectory(), be32(n->rom + 0x10), be32(n->rom + 0x14));
 		FILE* f = preload ? fopen(g->keysPath, "r") : NULL;
 		unsigned long long combine;
-		unsigned modes, lod, alphaDither;
+		unsigned modes, lod, flags;
 		int compareNoise, room = 0;
-		while (f && fscanf(f, "%llx %x %x %x %d", &combine, &modes, &lod, &alphaDither, &compareNoise) == 5) {
+		while (f && fscanf(f, "%llx %x %x %x %d", &combine, &modes, &lod, &flags, &compareNoise) == 5) {
 			if (g->pendingCount == room) {
 				room = room ? 2 * room : 256;
 				struct ProgramKey* more = realloc(g->pending, (size_t) room * sizeof(*more));
@@ -2489,7 +2783,10 @@ struct Glr* glrCreate(struct N64* n) {
 				}
 				g->pending = more;
 			}
-			g->pending[g->pendingCount++] = (struct ProgramKey) { combine, modes, lod, alphaDither, compareNoise != 0 };
+			// Skip keys from the other coverage setting, since they would never draw.
+			if (((flags & CVG_ON) != 0) == g->cover) {
+				g->pending[g->pendingCount++] = (struct ProgramKey) { combine, modes, lod, flags, compareNoise != 0 };
+			}
 		}
 		if (f) {
 			fclose(f);

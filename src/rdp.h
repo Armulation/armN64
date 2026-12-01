@@ -163,6 +163,10 @@ bool rdpTexelsUsed(const struct RDP*);
 // What the last pixel a primitive draws leaves for the next one's COMBINED input (lastCombined),
 // for a primitive another renderer draws.
 void rdpLastCombined(struct N64*, struct RDP*, const uint64_t* w, int op);
+// The depth slope (dzpix) a triangle's pixels carry, and a slope's 4-bit encoding. The depth image keeps
+// that encoding, and the blender's shifts for memory alpha compare against it.
+int rdpTriangleDz(const uint64_t* w, int op);
+int rdpDzEncode(int dz);
 // The depth image's depth at a pixel, 0 to 1.
 float rdpDepthAt(struct N64*, struct RDP*, int x, int y);
 // The same in the depth image at zAddr, width pixels a row.
