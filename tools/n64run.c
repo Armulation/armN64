@@ -7,6 +7,7 @@
 #include "n64.h"
 #include "rdp.h"
 #include "gles.h"
+#include "gfx-host.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -211,6 +212,16 @@ int main(int argc, char** argv) {
 	size_t size;
 	uint8_t* data = readFile(argv[1], &size);
 	struct N64* n = n64Create();
+	// The device for the GPU renderer (N64_RDP_GL). It's gfx on n64run's own EGL context with no window
+	// or, with N64_RDP_GL=vk, on n64run's own Vulkan device. N64RUN_VALIDATION=1 turns on the validation
+	// layer and counts its errors. N64RUN_SHADER_CACHE=dir keeps programs and pipelines there.
+	const char* rdpGl = getenv("N64_RDP_GL");
+	static struct GfxOwnHost host;
+	host = (struct GfxOwnHost) { .vulkan = rdpGl && rdpGl[0] == 'v', .application = "n64run", .cacheDirectory = getenv("N64RUN_SHADER_CACHE"),
+		                         .validation = getenv("N64RUN_VALIDATION") && strcmp(getenv("N64RUN_VALIDATION"), "0") };
+	if (n) {
+		n->glrHost = gfxOwnHost(&host);
+	}
 	// 64DD: N64DDIPL=the IPL ROM. A .ndd game boots from it; N64DDDISK=disk adds one to a cartridge.
 	const char* iplPath = getenv("N64DDIPL");
 	const char* diskPath = getenv("N64DDDISK");
@@ -455,10 +466,11 @@ int main(int argc, char** argv) {
 			struct timespec a, b;
 			int pw, ph;
 			clock_gettime(CLOCK_MONOTONIC, &a);
-			// As the core takes it: from the GL renderer's framebuffer when the GPU drew it last.
-			unsigned framebuffer;
+			// Take the picture the way the core does: from the GPU renderer's texture when the GPU drew it
+			// last.
+			struct GfxTexture* picture;
 			int px, py;
-			if (!n64GlPicture(n, &framebuffer, &px, &py, &pw, &ph) && !n64PictureStart(n, &pw, &ph)) {
+			if (!n64GlPicture(n, &picture, &px, &py, &pw, &ph) && !n64PictureStart(n, &pw, &ph)) {
 				n64Picture(n, frame, &pw, &ph);
 			}
 			clock_gettime(CLOCK_MONOTONIC, &b);
@@ -571,14 +583,14 @@ int main(int argc, char** argv) {
 			printf("r%-2d %016llx%s", i, (unsigned long long) c->gpr[i], i % 4 == 3 ? "\n" : "  ");
 		}
 	}
-	// N64GLSHOT=path: the GL renderer's picture as it drew it (at N64_GL_SCALE), as a PPM.
-	unsigned glFramebuffer;
+	// N64GLSHOT=path: saves the GPU renderer's picture as it drew it (at N64_GL_SCALE) as a PPM.
+	struct GfxTexture* glPicture;
 	int gx, gy, gw, gh;
-	if (getenv("N64GLSHOT") && n64GlPicture(n, &glFramebuffer, &gx, &gy, &gw, &gh)) {
+	if (getenv("N64GLSHOT") && n64GlPicture(n, &glPicture, &gx, &gy, &gw, &gh)) {
 		int k = n->glrScale;
 		uint32_t* image = malloc((size_t) gw * gh * k * k * 4);
 		FILE* f = fopen(getenv("N64GLSHOT"), "wb");
-		if (image && f && glrRead(n, glFramebuffer, gx, gy, gw, gh, image)) {
+		if (image && f && glrRead(n, glPicture, gx, gy, gw, gh, image)) {
 			fprintf(f, "P6\n%d %d\n255\n", gw * k, gh * k);
 			for (int y = 0; y < gh * k; ++y) {
 				for (int x = 0; x < gw * k; ++x) {

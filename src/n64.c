@@ -227,9 +227,9 @@ static void start(struct N64* n) {
 	n->skip.on = skip && (skip[0] == '1' || skip[0] == '2');
 	n->skip.automatic = skip && skip[0] == '2';
 	const char* rdpGl = setting(n, "N64_RDP_GL");
-	// "vk": the GL renderer with its GL done on Vulkan.
+	// "vk" puts the GPU renderer on a Vulkan device where its host makes one of its own.
 	n->rdpGl = rdpGl && (rdpGl[0] == '1' || rdpGl[0] == 'v');
-	glesUseVulkan(rdpGl && rdpGl[0] == 'v');
+	n->rdpVulkan = rdpGl && rdpGl[0] == 'v';
 	if (n->rdpGl) {
 		n->rdpThreads = 0;
 		n->rdpGpu = false;
@@ -480,7 +480,7 @@ void n64RunField(struct N64* n) {
 	aiUpdate(n);
 	n->nextVi += n->fieldCycles;
 	++n->fields;
-	if (n->glr && n->fle) {
+	if (n->glr) {
 		glrField(n);
 	}
 }
@@ -762,19 +762,19 @@ unsigned n64PictureBuffer(struct N64* n) {
 	return n->pictureGles && n->pictureRgba ? glesBuffer(n->pictureGles, n->pictureBinding) : 0;
 }
 
-// With the GL renderer, the VI's picture straight from the GPU when it drew it last (its gamma but no
-// VI filters, as HLE puts speed first): the framebuffer and the picture's first pixel there. False
-// when RDRAM has the picture.
-bool n64GlPicture(struct N64* n, unsigned* framebuffer, int* x, int* y, int* width, int* height) {
+// With the GPU renderer, gets the VI's picture straight from the GPU when the GPU drew it last. It has
+// its gamma but no VI filters, since HLE puts speed first. Returns its texture and where the picture's
+// first pixel is in it, or false when RDRAM has the picture.
+bool n64GlPicture(struct N64* n, struct GfxTexture** picture, int* x, int* y, int* width, int* height) {
 	struct ViSetup s;
 	if (!n->glr || !viSetup(n, &s)) {
 		return false;
 	}
 	int rows = s.h;
-	*framebuffer = glrPicture(n, s.origin, s.stride, s.wide ? 3 : 2, s.w, s.gammaOn, &rows, x, y);
+	*picture = glrPicture(n, s.origin, s.stride, s.wide ? 3 : 2, s.w, s.gammaOn, &rows, x, y);
 	*width = s.w;
 	*height = rows;
-	return *framebuffer != 0;
+	return *picture != NULL;
 }
 
 bool n64PictureSkipped(struct N64* n) {

@@ -9,13 +9,8 @@
 #include "gles.h"
 #include "n64.h"
 #include "rdp.h"
-#ifdef ARMN64_VULKAN
-#include "vkgl.h"
-#include "libretro_vulkan.h"
-#ifdef ARMULATORS_APP_VULKAN
-#include "vulkan-present.h"
-#endif
-#endif
+#include "gfx-gl.h"
+#include "gfx-vulkan.h"
 
 #include "libretro.h"
 #include "options.h"
@@ -101,6 +96,9 @@ static bool contextGiven, ownContext;
 // (current while the core runs).
 static bool vkFrontend;
 static struct Gles* vkGles;
+// With Renderer Vulkan, the GPU renderer's device: gfx's Vulkan on the frontend's device. The core owns
+// it and lends it to the renderer, and the pictures go to the frontend through it.
+static GfxDevice* vulkanDevice;
 
 static struct {
 	void (*GenTextures)(int, unsigned*);
@@ -118,6 +116,8 @@ static struct {
 	void (*MemoryBarrier)(unsigned);
 } gl;
 static unsigned presentTexture, presentFramebuffer;
+// A framebuffer in the frontend's context for reading the GPU renderer's picture (its gfx texture).
+static unsigned pictureFramebuffer;
 // The texture's size: 640 by 480, larger only for a picture that needs it (the GPU RDP's at its scale).
 static int presentWidth, presentHeight;
 static uint32_t presentRgba[640 * 480];
@@ -303,14 +303,14 @@ static bool highLevel(void) {
 	return !strcmp(accuracy(), "hle") || !strcmp(accuracy(), "fle");
 }
 
-// Whether the GL renderer draws with Vulkan: in the frontend's Vulkan context.
+// Whether the GPU renderer draws with Vulkan, on the frontend's Vulkan device.
 static bool vulkanContext;
 // Whether Renderer was Vulkan as the game loaded, and the notice that a switch waits for the game to be
 // opened again given.
 static bool loadedVulkan, rendererTold;
 
-// The renderer the option picks (GL for a value from before Auto went, and for Vulkan, which is GL's
-// drawing done with Vulkan).
+// The renderer the option picks. It's GL for a value saved before Auto was removed, and for Vulkan,
+// which runs the same GPU renderer on the frontend's Vulkan device.
 static const char* renderer(void) {
 	const char* value = optionValue(environment, "armn64_renderer");
 	if (value && (!strcmp(value, "gpu") || !strcmp(value, "cpu"))) {
@@ -726,12 +726,67 @@ static void diskSave(void) {
 	free(changes);
 }
 
+// Sends gfx's messages to the frontend's log.
+static void gfxLogged(void* user, const char* message) {
+	(void) user;
+	logMessage(RETRO_LOG_INFO, message);
+}
+
+// The GPU renderer's device (gfx-host.h). With Renderer Vulkan it's the core's device on the frontend's,
+// lent to the renderer. Otherwise it's gfx's GL on the context gles gives. That context is the
+// frontend's, the core's own standing in for a Vulkan frontend's, or the core's own beside a frontend
+// that gave none, made current while the core runs.
+static struct Gles* rendererGles;
+
+static void* rendererProc(const char* name) {
+	return glesProc(rendererGles, name);
+}
+
+static GfxDevice* rendererMake(void* user, char* error, size_t errorSize) {
+	(void) user;
+	if (vulkanContext) {
+		if (!vulkanDevice) {
+			snprintf(error, errorSize, "no Vulkan device from the frontend");
+		}
+		return vulkanDevice;
+	}
+	if (!(rendererGles = glesCreateContext(error, errorSize))) {
+		return NULL;
+	}
+	glesUse(rendererGles);
+	GfxDevice* d = gfxGlCreate(&(struct GfxGlOptions) { .getProcAddress = rendererProc, .log = gfxLogged, .cacheDirectory = glesCacheDirectory() }, error,
+	                           errorSize);
+	if (!d) {
+		glesDestroy(rendererGles);
+		rendererGles = NULL;
+	}
+	return d;
+}
+
+static void rendererDrop(void* user, GfxDevice* device) {
+	(void) user;
+	if (device == vulkanDevice) {
+		return;
+	}
+	gfxDestroy(device);
+	glesDestroy(rendererGles);
+	rendererGles = NULL;
+}
+
+static void rendererUse(void* user, GfxDevice* device) {
+	(void) user, (void) device;
+	if (rendererGles) {
+		glesUse(rendererGles);
+	}
+}
+
 static struct N64* startMachine(void) {
 	struct N64* n = n64Create();
 	if (!n) {
 		return NULL;
 	}
 	n->settings = settings;
+	n->glrHost = (struct GfxHost) { rendererMake, rendererDrop, rendererUse, NULL, NULL };
 	// A cheat cartridge goes in first, with its flash as last kept, the game on top of it (none: an
 	// empty cartridge).
 	static uint8_t empty[0x1000];
@@ -793,6 +848,7 @@ static void glReady(void* (*getProc)(const char* name)) {
 	gl.GenFramebuffers(1, &presentFramebuffer);
 	gl.BindFramebuffer(GL_READ_FRAMEBUFFER, presentFramebuffer);
 	gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, presentTexture, 0);
+	gl.GenFramebuffers(1, &pictureFramebuffer);
 }
 
 // The frontend made the context (again): the renderer starts in it, and the picture's texture.
@@ -804,57 +860,34 @@ static void hwReset(void) {
 static void hwDestroy(void) {
 	if (hwReady) {
 		gl.DeleteFramebuffers(1, &presentFramebuffer);
+		gl.DeleteFramebuffers(1, &pictureFramebuffer);
 		gl.DeleteTextures(1, &presentTexture);
 	}
 	hwReady = false;
 }
 
-#ifdef ARMN64_VULKAN
-// The frontend's Vulkan device: the GL renderer's GL done on it (vkgl.c), the picture handed over
-// with set_image.
+// The frontend's Vulkan device, for Renderer Vulkan. gfx's Vulkan runs on it as the GPU renderer's
+// device (vulkanDevice), and pictures are handed over with set_image (gfxVkShow).
 static const struct retro_hw_render_interface_vulkan* vulkan;
-
-static void vulkanLock(void* handle) {
-	vulkan->lock_queue(handle);
-}
-
-static void vulkanUnlock(void* handle) {
-	vulkan->unlock_queue(handle);
-}
-
-static uint32_t vulkanSyncIndex(void* handle) {
-	return vulkan->get_sync_index(handle);
-}
-
-static uint32_t vulkanSyncIndexMask(void* handle) {
-	return vulkan->get_sync_index_mask(handle);
-}
-
-static void vulkanWaitSyncIndex(void* handle) {
-	vulkan->wait_sync_index(handle);
-}
+// The CPU's picture on the GPU, on its way to the frontend's image.
+static GfxTexture* cpuPicture;
+static int cpuPictureWidth, cpuPictureHeight;
 
 static void vulkanReset(void) {
 	hwReady = false;
 	if (!environment(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, (void*) &vulkan) || !vulkan ||
 	    vulkan->interface_type != RETRO_HW_RENDER_INTERFACE_VULKAN || vulkan->interface_version != RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION) {
 		logMessage(RETRO_LOG_ERROR, "the frontend's Vulkan interface is missing or of another version");
+		vulkan = NULL;
 		return;
 	}
-	struct VkglFrontend fe = { vulkan->instance, vulkan->gpu, vulkan->device, vulkan->queue, vulkan->queue_index,
-		                       vulkan->get_instance_proc_addr, vulkan->get_device_proc_addr, vulkan->handle,
-		                       vulkan->lock_queue ? vulkanLock : NULL, vulkan->unlock_queue ? vulkanUnlock : NULL,
-		                       vulkanSyncIndex, vulkanSyncIndexMask, vulkan->wait_sync_index ? vulkanWaitSyncIndex : NULL, VK_FORMAT_UNDEFINED, NULL };
-#ifdef ARMULATORS_APP_VULKAN
-	fe.preferredPictureFormat = VK_FORMAT_B8G8R8A8_UNORM;
-	environment(ARMULATORS_ENVIRONMENT_VULKAN_SHARING, &fe.sharing);
-#endif
 	char error[256] = "";
-	if (!vkglCreate(&fe, error, sizeof(error))) {
+	vulkanDevice = gfxVkCreateLibretro(vulkan, &(struct GfxVkOptions) { .cacheDirectory = glesCacheDirectory(), .log = gfxLogged }, error, sizeof(error));
+	if (!vulkanDevice) {
 		logMessage(RETRO_LOG_ERROR, error);
 		return;
 	}
-	glReady(vkglProc);
+	hwReady = true;
 }
 
 // The device goes: the renderer's pictures back to RDRAM, the renderer gone (made again on the next
@@ -866,28 +899,17 @@ static void vulkanDestroy(void) {
 		machine->glr = NULL;
 	}
 	hwReady = false;
-	vkglDestroy();
+	if (vulkanDevice) {
+		gfxDestroyTexture(vulkanDevice, cpuPicture);
+		cpuPicture = NULL, cpuPictureWidth = cpuPictureHeight = 0;
+		gfxDestroy(vulkanDevice);
+		vulkanDevice = NULL;
+	}
 	vulkan = NULL;
 }
 
-// A Vulkan context for the GL renderer, when it is asked for or the frontend draws with Vulkan.
-// The frontend's device made here (when the frontend lets the core make it), with what vkgl draws
-// better with that the GPU has.
-static const VkApplicationInfo* vulkanApplication(void) {
-	static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "armN64", 1, "armN64", 1, VK_API_VERSION_1_1 };
-	return &app;
-}
-
-static bool vulkanDevice(struct retro_vulkan_context* context, VkInstance instance, VkPhysicalDevice gpu, VkSurfaceKHR surface,
-                         PFN_vkGetInstanceProcAddr get, retro_vulkan_create_device_wrapper_t create, void* opaque) {
-	struct VkglDevice d;
-	if (!vkglMakeDevice(instance, gpu, surface, get, create, opaque, &d)) {
-		return false;
-	}
-	*context = (struct retro_vulkan_context) { d.gpu, d.device, d.queue, d.queueFamily, d.presentQueue, d.presentFamily };
-	return true;
-}
-
+// Asks for a Vulkan context for the GPU renderer, when the option asks for it or the frontend draws with
+// Vulkan. If the frontend lets the core say, its device is made with what gfx draws better with.
 static bool askVulkanContext(void) {
 	unsigned preferred = RETRO_HW_CONTEXT_NONE;
 	environment(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
@@ -905,14 +927,25 @@ static bool askVulkanContext(void) {
 	}
 	struct retro_hw_render_context_negotiation_interface support = { RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN, 0 };
 	if (environment(RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT, &support) && support.interface_version >= 2) {
-		static const struct retro_hw_render_context_negotiation_interface_vulkan negotiation = {
-			RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN, 2, vulkanApplication, NULL, NULL, NULL, vulkanDevice,
-		};
-		environment(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, (void*) &negotiation);
+		static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "armN64", 1, "armN64", 1, VK_API_VERSION_1_1 };
+		environment(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, (void*) gfxVkNegotiation(&app));
 	}
 	return true;
 }
-#endif
+
+// Sends a rectangle (x, y, width, height) of a texture on vulkanDevice to the frontend at w by h. It's
+// copied into the frontend's image, which is then handed over. Without an image, the frontend shows the
+// last frame again.
+static void showVulkan(GfxTexture* from, const int rect[4], int w, int h) {
+	GfxTexture* image = vulkanDevice ? gfxVkPicture(vulkanDevice, w, h, GFX_FORMAT_RGBA8) : NULL;
+	if (image) {
+		gfxBlitTexture(vulkanDevice, image, (const int[4]) { 0, 0, w, h }, from, rect, GFX_NEAREST);
+		gfxVkShow(vulkanDevice, image);
+		// That ended the renderer's pass, since it's on the same device.
+		glrForget(machine);
+	}
+	videoRefresh(image ? RETRO_HW_FRAME_BUFFER_VALID : NULL, (unsigned) w, (unsigned) h, 0);
+}
 
 // The GPU renderer in the frontend's context when it draws with GL: a context of the same kind,
 // version 3.1 for GLES and 4.3 for a core profile (both run the renderer's GLSL ES shaders); a
@@ -1045,39 +1078,20 @@ static struct Crop overscan(int width, int height, int k) {
 	return (struct Crop) { side[0], side[1], side[2], side[3] };
 }
 
-// The frontend's framebuffer for a picture of width by height: GL's (rows bottom first, so the picture
-// goes in upside down) or, with Vulkan, an image of the GL renderer's on Vulkan or one shared with the
-// core's GL context (top row first); 0 when there is none.
+// Returns the frontend's framebuffer for a picture of width by height. With a GL frontend it's GL's,
+// whose rows run bottom first, so the picture goes in upside down. With a Vulkan frontend it's an image
+// shared with the core's GL context, top row first. Returns 0 when there is none.
 static unsigned frontendFramebuffer(int width, int height, bool* flip) {
 	*flip = !vkFrontend;
-#ifdef ARMN64_VULKAN
-	if (vulkanContext) {
-		*flip = false;
-		return vkglFrontendFramebuffer(width, height);
-	}
-#endif
 	return vkFrontend ? vkPresentTarget(width, height) : (unsigned) hw.get_current_framebuffer();
 }
 
 // The picture drawn to the frontend's framebuffer goes out (with Vulkan, its image handed over).
 static void frontendShow(unsigned width, unsigned height) {
-	bool given = true;
-#ifdef ARMN64_VULKAN
-	if (vulkanContext) {
-		// (the frontend keeps the pointer and reads it when it draws the frame, after retro_run)
-		static struct retro_vulkan_image image;
-		VkImage handle;
-		given = vulkan && vkglPicture(&handle, &image.image_view, &image.image_layout, &image.create_info);
-		if (given) {
-			vulkan->set_image(vulkan->handle, &image, 0, NULL, vulkan->queue_index);
-		}
-	}
-#endif
 	if (vkFrontend) {
 		vkPresentSubmit();
 	}
-	// Without an image set, the frontend shows the last frame again.
-	videoRefresh(given ? RETRO_HW_FRAME_BUFFER_VALID : NULL, width, height, 0);
+	videoRefresh(RETRO_HW_FRAME_BUFFER_VALID, width, height, 0);
 }
 
 // The VI's picture into the frontend's framebuffer, upside down for GL: from the GL buffer the GPU
@@ -1090,6 +1104,26 @@ static void present(int width, int height, unsigned buffer) {
 	// keeps its size when a game shows one and then the other.
 	int const up = machine->glr && machine->glrScale > k ? machine->glrScale / k : 1;
 	setGeometry(w * up, h * up);
+	if (vulkanContext) {
+		// The GPU RDP doesn't run on Vulkan, so only the CPU's picture gets here.
+		if (width > cpuPictureWidth || height > cpuPictureHeight) {
+			gfxDestroyTexture(vulkanDevice, cpuPicture);
+			cpuPictureWidth = width > cpuPictureWidth ? width : cpuPictureWidth, cpuPictureHeight = height > cpuPictureHeight ? height : cpuPictureHeight;
+			cpuPicture = gfxCreateTexture(vulkanDevice, &(struct GfxTextureInfo) { cpuPictureWidth, cpuPictureHeight, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED, 1 });
+		}
+		if (!cpuPicture) {
+			cpuPictureWidth = cpuPictureHeight = 0;
+			videoRefresh(NULL, (unsigned) (w * up), (unsigned) (h * up), 0);
+			return;
+		}
+		for (int i = 0; i < width * height; ++i) {
+			uint32_t p = picture[i];
+			presentRgba[i] = (p >> 16 & 0xFF) | (p & 0xFF00) | (p & 0xFF) << 16 | 0xFF000000u;
+		}
+		gfxUploadTexture(vulkanDevice, cpuPicture, 0, 0, width, height, presentRgba, 0);
+		showVulkan(cpuPicture, (const int[4]) { c.left, c.top, w, h }, w * up, h * up);
+		return;
+	}
 	bool flip;
 	unsigned const target = frontendFramebuffer(w * up, h * up, &flip);
 	if (vkFrontend && !target) {
@@ -1121,9 +1155,9 @@ static void present(int width, int height, unsigned buffer) {
 	frontendShow((unsigned) (w * up), (unsigned) (h * up));
 }
 
-// The GL renderer's picture from its framebuffer into the frontend's, upside down for GL, at the
-// renderer's scale (width and height are already scaled).
-static void presentGl(unsigned framebuffer, int x, int y, int width, int height) {
+// Copies the GPU renderer's picture from its texture into the frontend's framebuffer (upside down for
+// GL) or image, at the renderer's scale. width and height are already scaled.
+static void presentGl(GfxTexture* picture, int x, int y, int width, int height) {
 	int const k = machine->glrScale;
 	struct Crop c = overscan(width, height, k);
 	// Columns left of the framebuffer (a picture starting at the end of the row before) are cropped too
@@ -1132,6 +1166,10 @@ static void presentGl(unsigned framebuffer, int x, int y, int width, int height)
 	}
 	int const w = width - c.left - c.right, h = height - c.top - c.bottom;
 	setGeometry(w, h);
+	if (vulkanContext) {
+		showVulkan(picture, (const int[4]) { x * k + c.left, y * k + c.top, w, h }, w, h);
+		return;
+	}
 	bool flip;
 	unsigned const target = frontendFramebuffer(w, h, &flip);
 	if (vkFrontend && !target) {
@@ -1139,7 +1177,8 @@ static void presentGl(unsigned framebuffer, int x, int y, int width, int height)
 		return;
 	}
 	gl.Disable(GL_SCISSOR_TEST);
-	gl.BindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+	gl.BindFramebuffer(GL_READ_FRAMEBUFFER, pictureFramebuffer);
+	gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gfxGlTexture(picture), 0);
 	gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
 	gl.BlitFramebuffer(x * k + c.left, y * k + c.top, x * k + c.left + w, y * k + c.top + h, 0, flip ? h : 0, w, flip ? 0 : h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 	glrForget(machine);
@@ -1332,9 +1371,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 	// context of the core's own for its pictures, else the Vulkan renderer.
 	loadedVulkan = optionIs(environment, "armn64_renderer", "vulkan");
 	rendererTold = false;
-#ifdef ARMN64_VULKAN
 	vulkanContext = loadedVulkan && askVulkanContext();
-#endif
 	contextGiven = vulkanContext || askHardwareContext();
 	if (!contextGiven) {
 		unsigned preferred = RETRO_HW_CONTEXT_NONE;
@@ -1342,11 +1379,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 		ownContext = preferred == RETRO_HW_CONTEXT_VULKAN || preferred == RETRO_HW_CONTEXT_NONE;
 		hw.context_type = RETRO_HW_CONTEXT_NONE;
 		contextGiven = vkFrontend = preferred == RETRO_HW_CONTEXT_VULKAN && askVulkanPresent();
-#ifdef ARMN64_VULKAN
 		if (!contextGiven && preferred == RETRO_HW_CONTEXT_VULKAN) {
 			contextGiven = vulkanContext = askVulkanContext();
 		}
-#endif
 	}
 	chooseRenderer();
 	memcpy(game, info->data, info->size);
@@ -2005,13 +2040,14 @@ void retro_run(void) {
 	int width = 0, height = 0;
 	// The GPU RDP's picture goes from its buffer to the frontend's framebuffer without the CPU, and so
 	// does the GL renderer's.
-	unsigned buffer = 0, framebuffer = 0;
+	unsigned buffer = 0;
+	struct GfxTexture* gpuPicture = NULL;
 	int x = 0, y = 0;
 	if (machine->glr && n64PictureSkipped(machine)) {
 		videoRefresh(NULL, (unsigned) pictureWidth, (unsigned) pictureHeight, 0);
-	} else if (shared && hwReady && n64GlPicture(machine, &framebuffer, &x, &y, &width, &height) && width && height) {
+	} else if (shared && hwReady && n64GlPicture(machine, &gpuPicture, &x, &y, &width, &height) && width && height) {
 		width *= machine->glrScale, height *= machine->glrScale;
-		presentGl(framebuffer, x, y, width, height);
+		presentGl(gpuPicture, x, y, width, height);
 	} else if (shared && hwReady && n64PictureStart(machine, &width, &height) && width && height && (buffer = n64PictureBuffer(machine))) {
 		present(width, height, buffer);
 	} else if (n64Picture(machine, picture, &width, &height) && width && height) {

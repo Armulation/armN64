@@ -31,7 +31,10 @@ bool vkPresentShared(void) {
 
 #else
 
+// gfx defines this for the code that uses it.
+#ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
+#endif
 #include <vulkan/vulkan.h>
 #include "libretro_vulkan.h"
 

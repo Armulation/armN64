@@ -5,141 +5,48 @@
 #include "rdp.h"
 #include "gles.h"
 
+#include "gfx-gl.h"
+#include "gfx.h"
+
+#include "blit.frag.h"
+#include "blit.vert.h"
+#include "depth.frag.h"
+#include "depth_draw.frag.h"
+#include "draw.frag.h"
+#include "draw.vert.h"
+#include "fetch_depth_draw.frag.h"
+#include "fetch_draw.frag.h"
+
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-// The GL renderer (N64_RDP_GL, with hle): the GPU draws what the HLE makes and the RDP commands
-// around it, into a texture for each color image, with a combiner shader made for each combine
-// mode. The RDP keeps the state (rdp.c); what the GPU drew goes back to RDRAM when anything reads
-// it (rdpWait), and a color image goes up again from RDRAM when the GPU next draws into it. A
-// speed setting: not exact.
-
-typedef unsigned GLenum;
-typedef unsigned GLuint;
-typedef int GLint;
-typedef int GLsizei;
-typedef unsigned GLbitfield;
-typedef intptr_t GLintptr;
-typedef intptr_t GLsizeiptr;
-typedef unsigned char GLboolean;
-
-enum {
-	GL_TEXTURE_2D = 0x0DE1, GL_RGBA = 0x1908, GL_RGBA8 = 0x8058, GL_UNSIGNED_BYTE = 0x1401, GL_UNSIGNED_INT = 0x1405, GL_FLOAT = 0x1406, GL_R32F = 0x822E, GL_RED = 0x1903,
-	GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9, GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_DEPTH_ATTACHMENT = 0x8D00, GL_RENDERBUFFER = 0x8D41,
-	GL_DEPTH_COMPONENT24 = 0x81A6, GL_FRAMEBUFFER_COMPLETE = 0x8CD5, GL_DEPTH_STENCIL_ATTACHMENT = 0x821A, GL_DEPTH24_STENCIL8 = 0x88F0,
-	GL_STENCIL_TEST = 0x0B90, GL_EXTENSIONS = 0x1F03, GL_MAX_TEXTURE_SIZE = 0x0D33, GL_MAX_RENDERBUFFER_SIZE = 0x84E8, GL_STENCIL_BUFFER_BIT = 0x400, GL_KEEP = 0x1E00, GL_REPLACE = 0x1E01, GL_EQUAL = 0x202, GL_GEQUAL = 0x206,
-	GL_TEXTURE_MIN_FILTER = 0x2801, GL_TEXTURE_MAG_FILTER = 0x2800, GL_NEAREST = 0x2600, GL_TEXTURE_WRAP_S = 0x2802,
-	GL_TEXTURE_WRAP_T = 0x2803, GL_CLAMP_TO_EDGE = 0x812F, GL_REPEAT = 0x2901, GL_MIRRORED_REPEAT = 0x8370, GL_LINEAR = 0x2601, GL_TEXTURE0 = 0x84C0,
-	GL_ARRAY_BUFFER = 0x8892, GL_STREAM_DRAW = 0x88E0, GL_FUNC_ADD = 0x8006, GL_MAX = 0x8008, GL_STREAM_READ = 0x88E1, GL_MAP_READ_BIT = 1, GL_TRIANGLES = 4, GL_MAP_WRITE_BIT = 2, GL_MAP_UNSYNCHRONIZED_BIT = 0x20,
-	GL_SCISSOR_TEST = 0x0C11, GL_DEPTH_TEST = 0x0B71, GL_BLEND = 0x0BE2, GL_POLYGON_OFFSET_FILL = 0x8037,
-	GL_DITHER = 0x0BD0, GL_COLOR_BUFFER_BIT = 0x4000, GL_DEPTH_BUFFER_BIT = 0x100,
-	GL_LESS = 0x201, GL_LEQUAL = 0x203, GL_ALWAYS = 0x207,
-	GL_ZERO = 0, GL_ONE = 1, GL_SRC_ALPHA = 0x302, GL_ONE_MINUS_SRC_ALPHA = 0x303, GL_CONSTANT_ALPHA = 0x8003,
-	GL_VERTEX_SHADER = 0x8B31, GL_FRAGMENT_SHADER = 0x8B30, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82,
-	GL_PACK_ALIGNMENT = 0x0D05, GL_UNPACK_ALIGNMENT = 0x0CF5,
-	GL_UNPACK_ROW_LENGTH = 0x0CF2, GL_UNPACK_SKIP_ROWS = 0x0CF3, GL_UNPACK_SKIP_PIXELS = 0x0CF4, GL_PACK_ROW_LENGTH = 0x0D02,
-	GL_PACK_SKIP_ROWS = 0x0D03, GL_PACK_SKIP_PIXELS = 0x0D04, GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_UNPACK_BUFFER = 0x88EC,
-	GL_CULL_FACE = 0x0B44,
-};
+// The GPU renderer (N64_RDP_GL, with hle). The GPU draws what the HLE produces and the RDP commands
+// around it, through gfx on the device its host provides (Vulkan or GL, see gfx-host.h). Each color image
+// gets a texture, and the combiner (src/shaders/draw.frag) is built for each combine mode. rdp.c keeps
+// the RDP's state. What the GPU drew goes back to RDRAM when anything reads it (rdpWait), and a color
+// image is uploaded from RDRAM again when the GPU next draws into it. This is a speed setting and is not
+// exact.
 
 // LEVELS: the tiles a primitive's texels can come from (the level of detail picks up to eight), each
-// on its own texture unit; uploads use the one after, and the image read back (Glr barrier) the next.
-enum { LEVELS = 8, TARGETS = 8, TARGET_ROWS = 480, PROGRAMS = 256, TEXTURES = 1024, TEXTURE_BUCKETS = 2048, BATCH_VERTICES = 1 << 16, VERTEX_FLOATS = 11,
-       VERTEX_BUFFER_BYTES = BATCH_VERTICES * VERTEX_FLOATS * 4 * 2 };
+// at its own binding. PROGRAMS: how many combine-mode keys are kept (gfx keeps their pipelines).
+enum { LEVELS = 8, TARGETS = 8, TARGET_ROWS = 480, PROGRAMS = 1024, TEXTURES = 1024, TEXTURE_BUCKETS = 2048, BATCH_VERTICES = 1 << 16, VERTEX_FLOATS = 11 };
 
-struct Gl {
-	void (*MaxShaderCompilerThreadsKHR)(GLuint);
-	void (*GenFramebuffers)(GLsizei, GLuint*);
-	void (*BindFramebuffer)(GLenum, GLuint);
-	void (*BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
-	void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
-	void (*FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
-	GLenum (*CheckFramebufferStatus)(GLenum);
-	void (*DeleteFramebuffers)(GLsizei, const GLuint*);
-	void (*GenRenderbuffers)(GLsizei, GLuint*);
-	void (*DeleteRenderbuffers)(GLsizei, const GLuint*);
-	void (*BindRenderbuffer)(GLenum, GLuint);
-	void (*RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
-	void (*GenTextures)(GLsizei, GLuint*);
-	void (*DeleteTextures)(GLsizei, const GLuint*);
-	void (*BindTexture)(GLenum, GLuint);
-	void (*ActiveTexture)(GLenum);
-	void (*TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
-	void (*TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*);
-	void (*TexParameteri)(GLenum, GLenum, GLint);
-	void (*Viewport)(GLint, GLint, GLsizei, GLsizei);
-	void (*Scissor)(GLint, GLint, GLsizei, GLsizei);
-	void (*Enable)(GLenum);
-	void (*Disable)(GLenum);
-	void (*ClearColor)(float, float, float, float);
-	void (*ClearDepthf)(float);
-	void (*Clear)(GLbitfield);
-	void (*DepthFunc)(GLenum);
-	void (*DepthMask)(GLboolean);
-	void (*BlendFunc)(GLenum, GLenum);
-	void (*BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum);
-	void (*BlendEquationSeparate)(GLenum, GLenum);
-	void (*BlendColor)(float, float, float, float);
-	void (*PolygonOffset)(float, float);
-	void (*StencilFunc)(GLenum, GLint, GLuint);
-	void (*StencilOp)(GLenum, GLenum, GLenum);
-	void (*ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
-	void (*ClearStencil)(GLint);
-	const unsigned char* (*GetString)(GLenum);
-	void (*GetIntegerv)(GLenum, GLint*);
-	void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*);
-	void (*PixelStorei)(GLenum, GLint);
-	GLuint (*CreateShader)(GLenum);
-	void (*ShaderSource)(GLuint, GLsizei, const char* const*, const GLint*);
-	void (*CompileShader)(GLuint);
-	void (*GetShaderiv)(GLuint, GLenum, GLint*);
-	void (*GetShaderInfoLog)(GLuint, GLsizei, GLsizei*, char*);
-	void (*DeleteShader)(GLuint);
-	GLuint (*CreateProgram)(void);
-	void (*AttachShader)(GLuint, GLuint);
-	void (*LinkProgram)(GLuint);
-	void (*GetProgramiv)(GLuint, GLenum, GLint*);
-	void (*GetProgramInfoLog)(GLuint, GLsizei, GLsizei*, char*);
-	void (*UseProgram)(GLuint);
-	void (*DeleteProgram)(GLuint);
-	GLint (*GetUniformLocation)(GLuint, const char*);
-	void (*Uniform1i)(GLint, GLint);
-	void (*Uniform1f)(GLint, float);
-	void (*Uniform2f)(GLint, float, float);
-	void (*Uniform4f)(GLint, float, float, float, float);
-	void (*Uniform4iv)(GLint, GLsizei, const GLint*);
-	void (*GenVertexArrays)(GLsizei, GLuint*);
-	void (*BindVertexArray)(GLuint);
-	void (*GenBuffers)(GLsizei, GLuint*);
-	void (*BindBuffer)(GLenum, GLuint);
-	void (*BufferData)(GLenum, GLsizeiptr, const void*, GLenum);
-	void* (*MapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
-	GLboolean (*UnmapBuffer)(GLenum);
-	void (*VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void*);
-	void (*VertexAttribIPointer)(GLuint, GLint, GLenum, GLsizei, const void*);
-	void (*EnableVertexAttribArray)(GLuint);
-	void (*DrawArrays)(GLenum, GLint, GLsizei);
-	void (*Flush)(void);
-	// GL_NV_texture_barrier, where there is no framebuffer fetch.
-	void (*TextureBarrierNV)(void);
-	void (*RenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
-};
+// The combiner's bindings (draw.frag). The tiles' textures are 0 to 7, followed by its uniforms and the
+// image it reads with FETCH.
+enum { BIND_UNIFORMS = 8, BIND_TARGET = 10 };
 
-// A color image the GPU draws into: its texture and framebuffer, whether the texture has the
-// RDRAM's pixels, and the rows drawn since they last went back.
+// A color image the GPU draws into. It tracks its texture, whether the texture holds RDRAM's pixels, and
+// the rows drawn since they last went back.
 struct Target {
 	uint32_t addr, width;
 	int size;
-	GLuint texture, framebuffer;
+	GfxTexture* texture;
 	// Rows loaded from RDRAM since the GPU last gave its pixels back.
 	int loadedRows;
 	int dirtyFrom, dirtyTo;
-	// With multisampling: the color drawn to, and whether the texture lacks what was drawn there.
-	GLuint msaa, msaaFramebuffer;
-	bool unresolved;
 	uint64_t used;
 	// Rows whose pages are flagged for rdpWait since the last sync.
 	int marked;
@@ -152,9 +59,10 @@ struct Target {
 	// Its pixels to an RDP pixel (scaleFor).
 	int scale;
 	// FLE: the CPU reads what the GPU drew a field late (glrField): read since the last field, and
-	// rows packFrom to packTo copied into pack at the last field, for RDRAM at the next.
+	// rows packFrom to packTo, read back into pack at the last field and written to RDRAM at the next.
 	bool readSince;
-	GLuint pack;
+	GfxReadback* pack;
+	size_t packSize;
 	int packFrom, packTo;
 };
 
@@ -171,34 +79,17 @@ struct ProgramKey {
 	bool compareNoise;
 };
 
-// A program's uniforms as last set.
-struct Uniforms {
-	float size[2], prim[4], env[4], fog[4], blend[4], primLod, primDepth, k[2], lastCombined[4];
-	int persp, scale, tile[LEVELS][12], image[LEVELS][4], key[4], keyFlags[4];
-};
-
+// A key's program: draw.frag with the key as its specialization constants (specs[0-4]). Its pipelines are
+// made in the background (gfxPrepare) and drawn with once gfx has them ready (gfxPrepared). Until then
+// the program for any key draws instead.
 struct Program {
 	struct ProgramKey key;
-	GLuint program;
-	GLint size, persp, scale, prim, env, fog, blend, primLod, primDepth, k, lastCombined, tile[LEVELS], image[LEVELS], texture[LEVELS], memory, keyAt, keyFlagsAt;
-	struct Uniforms set;
-	bool uniformsSet;
-	// Linked in the background (GL_KHR_parallel_shader_compile) and not known to be done yet: its
-	// source, for its binary to be kept when it is.
-	bool pending;
-	char* source;
-};
-
-// What GL is set to (-1: not known), so a batch changes only what differs.
-struct Applied {
-	GLuint framebuffer, program, texture[LEVELS + 2];
-	int unit, viewport, scissorOn, scissor[4], scissorScale, depth, depthMask, offset, blend;
-	float blendConstant;
+	uint32_t specs[5];
 };
 
 struct Texture {
 	uint64_t hash;
-	GLuint texture;
+	GfxTexture* texture;
 	// Its rows repeat every period (TMEM wraps): only those are decoded, 0 when all are. Columns past
 	// fold are rows two on (fold texels a line twice), so only fold are decoded, 0 when all are. A
 	// negative fold is minus a line's texels: TMEM decoded once for even and once for odd rows, period
@@ -206,8 +97,6 @@ struct Texture {
 	int width, height, period, fold;
 	// The decoded texels' columns and rows.
 	int cols, rows;
-	// FLE: how the GPU samples it (wrap S, wrap T, filter), as last set.
-	GLint sampling[3];
 	uint64_t used;
 	// The next texture in its hash bucket (index + 1, 0 for none).
 	int next;
@@ -217,8 +106,10 @@ struct Texture {
 struct DrawState {
 	struct Target* target;
 	struct Program* program;
-	// The key the program for any key draws as (uKey, uKeyFlags), zero with a key's own program.
-	int anyKey[4], anyFlags[4];
+	// The key in the form the program for any key takes it, as push constants. anyKey holds the combine
+	// mode's high and low words, the modes and the level of detail. anyFlags holds whether the first
+	// cycle reads the last COMBINED, the alpha dither and the alpha compare against noise.
+	uint32_t anyKey[4], anyFlags[4];
 	struct Texture* texture[LEVELS];
 	int tile[LEVELS][12];
 	float prim[4], env[4], fog[4], blend[4], primLod, primDepth, k[2], lastCombined[4];
@@ -227,7 +118,7 @@ struct DrawState {
 	// Into the GPU's depth only (depthTriangle).
 	bool depthOnly;
 	// Coverage kept as it was (other modes' cvg_dst 3, not decals): the pixels are marked 1 in alpha,
-	// not drawn (markSaved), and go back keeping the coverage RDRAM has.
+	// not as drawn (the mark), and they go back to RDRAM keeping the coverage it has.
 	bool coverageSave;
 	// The image's pixels read (image read, or memory in the blender).
 	bool readsImage;
@@ -237,50 +128,46 @@ struct DrawState {
 	float blendConstant;
 };
 
-// The triangles drawn to the bound image since the last barrier: copies and bounds; DRAWN of them
-// when that's unknown.
-enum { DRAWN = 64 };
-struct Drawn {
-	int count;
-	float triangle[DRAWN][3 * VERTEX_FLOATS];
-	float box[DRAWN][4];
+// draw.frag's uniforms (its Draw block, std140). Each level's tile addressing takes three entries in tile
+// (shiftS, shiftT, sl, tl; sh, th, cmS, cmT; maskS, maskT, bilinear, FLE's sampler), and image holds each
+// tile's texture size (width, height, fold, period).
+struct DrawUniforms {
+	float prim[4], env[4], fog[4], blend[4], lastCombined[4];
+	float size[2], k[2];
+	float primLod, primDepth;
+	int32_t persp, scale;
+	int32_t tile[3 * LEVELS][4];
+	int32_t image[LEVELS][4];
 };
 
 struct Glr {
-	struct Gles* gles;
+	// The device the host gave us, and the host itself.
+	GfxDevice* device;
+	struct GfxHost host;
 	// Each tile's texture as of a TMEM generation.
 	struct Texture* tileTexture[8];
 	uint32_t tileGen[8], tileTlut[8];
 	// Where the search for a texture's slot starts.
 	int textureHand;
-	struct Gl gl;
 	struct Target target[TARGETS];
-	GLuint depth, vertexArray, vertexBuffer, vertexShader;
-	// The depth alone, to clear all of it: through a smaller color image only that much clears. Its
-	// size: as wide and tall as the targets and depth uploads so far (depthSize).
-	GLuint depthFramebuffer;
+	// The depth (and stencil) the targets share. It is at least as wide and tall as the targets and the
+	// depth uploads have needed so far (depthSize).
+	GfxTexture* depth;
 	uint32_t depthWidth;
 	int depthRows;
-	// A target's taller texture, for its rows to be copied in (grow).
-	GLuint growFramebuffer;
-	// The program marking the pixels a coverage-keeping batch covers (markSaved), and its uniforms.
-	GLuint markProgram;
-	GLint markSize, markPersp;
+	// The target whose pass is open (being drawn into, with the depth), or NULL.
+	struct Target* pass;
 	// The target giving rows back for a read while it keeps them (glrTouched): its own write to
 	// RDRAM leaves it as it is.
 	struct Target* own;
-	// Multisampling (N64_GL_MSAA, with framebuffer fetch only): samples a pixel, the depth the targets'
-	// multisampled colors share, and the program that copies rows into one.
-	int samples;
-	GLuint msaaDepth, msaaDepthFramebuffer, pushProgram;
-	GLint pushSource, pushScale;
 	// Drawing a triangle into the depth image (depthTriangle).
 	bool depthImage;
 	// The depth image at zAddr, as last drawn (zWidth pixels a row, zRows rows; zBytes the most it has
 	// covered): what the RDP's rectangles, the CPU or a DMA wrote there since the GPU's depth took it
 	// (zLo to zHi, Resident Evil 2's backgrounds, which it writes at another width) goes into the GPU's
 	// depth before the next draw that reads or writes depth, at that draw's width. Its pages are marked
-	// for the writes to be seen (again once a picture, zMark). The program that writes it.
+	// so that writes there are caught (marked again after each picture, zMark). zTexture is the texture
+	// the depth is uploaded through.
 	bool zPending, zMark;
 	uint32_t zAddr, zWidth, zBytes, zLo, zHi;
 	// The depth images draws last read or wrote depth in, the width they did at and the field they
@@ -288,8 +175,8 @@ struct Glr {
 	uint32_t zUsed[4], zUsedWidth[4];
 	uint64_t zUsedField[4];
 	int zRows;
-	GLuint zProgram, zTexture;
-	GLint zSource, zParams;
+	GfxTexture* zTexture;
+	int zTextureWidth, zTextureHeight;
 	// A program read COMBINED where it is the previous pixel's: from then on each primitive's last
 	// pixel is combined in software for the next (rdpLastCombined).
 	bool chained;
@@ -298,29 +185,28 @@ struct Glr {
 	int scale;
 	// High-resolution images at the full scale too (N64_GL_SCALING=internal).
 	bool internal;
-	GLuint native, nativeFramebuffer;
-	// The program laying a 16-bit image out again at another width (relayout), and its uniforms.
-	GLuint relayoutProgram;
-	GLint relayoutSource, relayoutParams;
-	bool relayoutTried;
-	// The VI's gamma on a picture: its program, and the texture it draws into.
-	GLuint gammaProgram, gammaTexture, gammaFramebuffer;
-	GLint gammaSource;
+	GfxTexture* native;
+	// The texture the VI's gamma pass draws a picture into.
+	GfxTexture* gammaTexture;
 	int gammaWidth, gammaHeight;
-	bool gammaTried;
 	// Seal Edges (N64_GL_SEAL): how far, in the RDP's pixels, opaque triangles reach past their lower
 	// and right edges to cover the cracks between them that the RDP's coverage fills (sealOutline).
 	float seal;
-	// The scale of the target drawn to, for the scissor.
-	int drawScale;
+	// The programs. draw holds the combiner (draw.frag) built plain, with DEPTH, with FETCH and with
+	// both. blit does the passes over a target (blit.frag), mark draws the coverage mark (draw.vert with
+	// blit.frag's mark), and depthProgram loads the depth from RDRAM (depth.frag).
+	GfxProgram* draw[4];
+	GfxProgram *blit, *mark, *depthProgram;
 	struct Program programs[PROGRAMS];
 	int programCount;
-	// The program for any key (anyBody), made when the GPU makes programs in the background: it draws
-	// while a key's own program is made, instead of the game waiting for it.
-	struct Program any;
-	bool anyMade;
-	// The game's programs kept by their keys (glesCacheDirectory), made again as the renderer starts:
-	// pending, with pendingDone of them made (all at once, or a few a frame through glrPrecompile).
+	// draw.frag's VARIANT (the filter, Shader Accuracy Fast, FLE), shared by every key.
+	uint32_t variant;
+	// N64_GL_BACKGROUND=0: each key draws with its own program from its first draw. Its pipeline is made
+	// right then and waited for, and the program for any key is never used.
+	bool wait;
+	// The game's keys from earlier runs (glesCacheDirectory), whose pipelines are requested again when
+	// the renderer starts. pending holds them and pendingDone counts those requested so far, either all
+	// at once or a few a frame through glrPrecompile.
 	char keysPath[4400];
 	bool preloading;
 	struct ProgramKey* pending;
@@ -335,8 +221,6 @@ struct Glr {
 	int filter;
 	// FLE: the simple shaders, and tiles the GPU's sampler wraps and filters as the RDP does sampled by it.
 	bool fle;
-	// A pixel nobody sees, and a texture for every unit, to draw a program once with.
-	GLuint warmFramebuffer, warmTexture;
 	struct Texture textures[TEXTURES];
 	int textureBucket[TEXTURE_BUCKETS];
 	uint64_t clock;
@@ -344,21 +228,26 @@ struct Glr {
 	bool stateSet;
 	float* batch;
 	int batchCount;
-	uint8_t* rows;
 	uint32_t* image;
-	struct Applied applied;
-	size_t vertexOffset;
+	// The readback for the GPU's pixels (writePixels, glrRead), and its size.
+	GfxReadback* readback;
+	size_t readbackSize;
 	// The stencil value the last decal batch marked its pixels with.
 	int stencilRef;
 	// The primitive's number (the RDP's seq), for the noise.
 	uint32_t seq;
-	// The shader reads the image (EXT_shader_framebuffer_fetch): it blends as the RDP does.
+	// The renderer's work count (batches, uploads, rows and syncs) when gfx's turn last ended. turnDue
+	// means the turn should end once the open pass does, and turnWaited counts the fields it has waited
+	// for that.
+	uint64_t turnWork;
+	bool turnDue;
+	int turnWaited;
+	// A depth clear (the game's fill of its depth image) that hasn't been done yet. It happens when the
+	// next pass over all of the depth begins, so a tiler neither loads the depth nor clears it
+	// separately, or before anything else uses it.
+	bool depthClear;
+	// The shader reads the image (framebuffer fetch) and blends as the RDP does.
 	bool fetch;
-	// Without framebuffer fetch the shader reads the image from its texture (GL_NV_texture_barrier),
-	// a draw at a time where they may overlap.
-	bool barrier;
-	struct Drawn drawn;
-	bool depthReady;
 	// The HLE's corners for triangles it has sent and the RDP hasn't reached yet (a ring).
 	struct GlrCorners* queue;
 	uint32_t queueRead, queueWrite;
@@ -368,328 +257,106 @@ struct Glr {
 	int fastKey, fastRows;
 };
 
-static void useFramebuffer(struct Glr* g, GLuint framebuffer) {
-	if (g->applied.framebuffer != framebuffer) {
-		g->gl.BindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-		g->applied.framebuffer = framebuffer;
+// Makes the renderer's device current on this thread (its host's GL context) before it draws.
+static void use(struct Glr* g) {
+	if (g->host.use) {
+		g->host.use(g->host.user, g->device);
 	}
 }
 
-static void useScissor(struct Glr* g, bool on, int x, int y, int w, int h);
-
-static void resolve(struct Glr* g, struct Target* t);
-
-// Rows from to to - 1 between a target and the texture at the RDP's resolution, scaled (nearest).
-static void blitRows(struct Glr* g, struct Target* t, int from, int to, bool toTarget) {
-	struct Gl* gl = &g->gl;
-	if (!toTarget) {
-		resolve(g, t);
-	}
-	int const k = t->scale, w = (int) t->width;
-	useScissor(g, false, 0, 0, 0, 0);
-	gl->BindFramebuffer(GL_READ_FRAMEBUFFER, toTarget ? g->nativeFramebuffer : t->framebuffer);
-	gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, toTarget ? t->framebuffer : g->nativeFramebuffer);
-	if (toTarget) {
-		gl->BlitFramebuffer(0, from, w, to, 0, from * k, w * k, to * k, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+// Ends gfx's turn, so what it keeps for a turn (its streams, command buffers and freed objects) can be
+// reused. A host that shows pictures may do this when it shows one (its frame); otherwise gfx is flushed
+// here.
+static void endTurn(struct Glr* g) {
+	g->turnDue = false, g->turnWaited = 0;
+	if (g->host.frame) {
+		g->host.frame(g->host.user, g->device, g);
 	} else {
-		gl->BlitFramebuffer(0, from * k, w * k, to * k, 0, from, w, to, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+		gfxFlush(g->device);
 	}
-	gl->BindFramebuffer(GL_FRAMEBUFFER, g->nativeFramebuffer);
-	g->applied.framebuffer = g->nativeFramebuffer;
 }
 
-// Where a target is drawn: its multisampled color when there is one, which the texture then lacks.
-static GLuint drawTo(struct Glr* g, struct Target* t) {
-	if (!g->samples) {
-		return t->framebuffer;
-	}
-	t->unresolved = true;
-	return t->msaaFramebuffer;
-}
-
-// The multisampled color into the target's texture, before anything reads it.
-static void resolve(struct Glr* g, struct Target* t) {
-	if (!g->samples || !t->unresolved) {
-		return;
-	}
-	struct Gl* gl = &g->gl;
-	int const w = (int) t->width * t->scale, h = t->height * t->scale;
-	useScissor(g, false, 0, 0, 0, 0);
-	gl->BindFramebuffer(GL_READ_FRAMEBUFFER, t->msaaFramebuffer);
-	gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, t->framebuffer);
-	gl->BlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-	gl->BindFramebuffer(GL_FRAMEBUFFER, t->framebuffer);
-	g->applied.framebuffer = t->framebuffer;
-	t->unresolved = false;
-}
-
-static void useTexture(struct Glr* g, int unit, GLuint texture);
-
-// Rows from to to - 1 of source (at the RDP's resolution when it is the native texture) into the
-// target's multisampled color, which a blit can't write.
-static void pushRows(struct Glr* g, struct Target* t, GLuint source, int from, int to) {
-	if (!g->samples) {
-		return;
-	}
-	struct Gl* gl = &g->gl;
-	int const k = t->scale;
-	gl->BindFramebuffer(GL_FRAMEBUFFER, t->msaaFramebuffer);
-	gl->Viewport(0, 0, (GLsizei) t->width * k, TARGET_ROWS * k);
-	gl->Enable(GL_SCISSOR_TEST);
-	gl->Scissor(0, from * k, (GLsizei) t->width * k, (to - from) * k);
-	gl->Disable(GL_DEPTH_TEST);
-	gl->Disable(GL_BLEND);
-	gl->Disable(GL_POLYGON_OFFSET_FILL);
-	gl->DepthMask(0);
-	gl->UseProgram(g->pushProgram);
-	gl->ActiveTexture(GL_TEXTURE0);
-	gl->BindTexture(GL_TEXTURE_2D, source);
-	gl->Uniform1i(g->pushSource, 0);
-	gl->Uniform1i(g->pushScale, source == g->native ? k : 1);
-	gl->DrawArrays(5, 0, 4);
-	memset(&g->applied, 0xFF, sizeof(g->applied));
-}
-
-static void useTexture(struct Glr* g, int unit, GLuint texture) {
-	if (g->applied.texture[unit] != texture) {
-		if (g->applied.unit != unit) {
-			g->gl.ActiveTexture(GL_TEXTURE0 + (GLenum) unit);
-			g->applied.unit = unit;
+// Ends the open pass, and gfx's turn with it if one is due.
+static void endPass(struct Glr* g) {
+	if (g->pass) {
+		gfxEndPass(g->device);
+		g->pass = NULL;
+		if (g->turnDue) {
+			endTurn(g);
 		}
-		g->gl.BindTexture(GL_TEXTURE_2D, texture);
-		g->applied.texture[unit] = texture;
 	}
 }
 
-// The unit after the levels' for uploads, active.
-static void uploadTexture(struct Glr* g, GLuint texture) {
-	useTexture(g, LEVELS, texture);
-	if (g->applied.unit != LEVELS) {
-		g->gl.ActiveTexture(GL_TEXTURE0 + LEVELS);
-		g->applied.unit = LEVELS;
+// Does the depth's pending clear now, for a use other than a pass over all of it (outside a pass).
+static void depthCleared(struct Glr* g) {
+	if (g->depthClear) {
+		g->depthClear = false;
+		gfxClearTexture(g->device, g->depth, (const float[4]) { 1.0f, 0, 0, 0 });
 	}
 }
 
-static void useScissor(struct Glr* g, bool on, int x, int y, int w, int h) {
-	struct Applied* a = &g->applied;
-	if (a->scissorOn != on) {
-		on ? g->gl.Enable(GL_SCISSOR_TEST) : g->gl.Disable(GL_SCISSOR_TEST);
-		a->scissorOn = on;
+// Starts drawing into a target. Opens its pass (its color and the depth the targets share) and sets the
+// viewport to TARGET_ROWS rows at its scale, which is how the vertices map them.
+static void passInto(struct Glr* g, struct Target* t) {
+	if (g->pass == t) {
+		return;
 	}
-	if (on && (a->scissor[0] != x || a->scissor[1] != y || a->scissor[2] != w || a->scissor[3] != h || a->scissorScale != g->drawScale)) {
-		g->gl.Scissor(x * g->drawScale, y * g->drawScale, w * g->drawScale, h * g->drawScale);
-		a->scissor[0] = x, a->scissor[1] = y, a->scissor[2] = w, a->scissor[3] = h, a->scissorScale = g->drawScale;
+	endPass(g);
+	// The pass does the depth's pending clear as it begins if it covers all of the depth. Its draws read
+	// the target when the shader blends.
+	bool const clear = g->depthClear && t->width * (uint32_t) t->scale >= g->depthWidth && t->height * t->scale >= g->depthRows;
+	if (!clear) {
+		depthCleared(g);
+	}
+	g->depthClear = false;
+	struct GfxPass const pass = { .colors = { { t->texture, GFX_LOAD, false, { 0 } } }, .depth = { g->depth, clear ? GFX_CLEAR : GFX_LOAD, false, { 1.0f, 0 } },
+		                          .fetch = g->fetch };
+	gfxBeginPass(g->device, &pass);
+	gfxViewport(g->device, 0, 0, (float) (t->width * (uint32_t) t->scale), (float) (TARGET_ROWS * t->scale));
+	g->pass = t;
+}
+
+// Runs a blit.frag pass of the given kind over one of the renderer's own textures (not a target's), with
+// source bound and params. It draws rows from to to - 1 at scale and keeps the rest.
+static void blitInto(struct Glr* g, GfxTexture* into, int width, int from, int to, int scale, int kind, GfxTexture* source, const int params[4]) {
+	endPass(g);
+	GfxDevice* d = g->device;
+	struct GfxPass const pass = { .colors = { { into, GFX_LOAD, false, { 0 } } } };
+	gfxBeginPass(d, &pass);
+	struct GfxState s = { 0 };
+	s.specs[0] = (uint32_t) kind;
+	gfxUse(d, g->blit, &s);
+	gfxBindTexture(d, 0, source, (struct GfxSampler) { 0 });
+	gfxConstants(d, params, 16);
+	gfxScissor(d, 0, from * scale, width * scale, (to - from) * scale);
+	gfxDraw(d, 3, 0);
+	gfxEndPass(d);
+}
+
+// Copies rows from to to - 1 between a target and the texture at the RDP's resolution, scaled with
+// nearest filtering.
+static void blitRows(struct Glr* g, struct Target* t, int from, int to, bool toTarget) {
+	endPass(g);
+	int const k = t->scale, w = (int) t->width;
+	int const native[4] = { 0, from, w, to - from }, scaled[4] = { 0, from * k, w * k, (to - from) * k };
+	if (toTarget) {
+		gfxBlitTexture(g->device, t->texture, scaled, g->native, native, GFX_NEAREST);
+	} else {
+		gfxBlitTexture(g->device, g->native, native, t->texture, scaled, GFX_NEAREST);
 	}
 }
 
-static void useDepthMask(struct Glr* g, bool on) {
-	if (g->applied.depthMask != on) {
-		g->gl.DepthMask(on);
-		g->applied.depthMask = on;
+// Returns a readback of at least size bytes.
+static GfxReadback* readbackOf(struct Glr* g, size_t size) {
+	if (size > g->readbackSize) {
+		gfxDestroyReadback(g->device, g->readback);
+		g->readback = gfxCreateReadback(g->device, size);
+		g->readbackSize = g->readback ? size : 0;
 	}
+	return g->readback;
 }
 
-static void uniform(struct Glr* g, GLint location, int count, const float* values, float* set) {
-	if (memcmp(values, set, (size_t) count * sizeof(float))) {
-		count == 1 ? g->gl.Uniform1f(location, values[0]) : count == 2 ? g->gl.Uniform2f(location, values[0], values[1])
-		                                                     : g->gl.Uniform4f(location, values[0], values[1], values[2], values[3]);
-		memcpy(set, values, (size_t) count * sizeof(float));
-	}
-}
-
-static bool loadGl(struct Glr* g) {
-	struct Gl* gl = &g->gl;
-#define GLFN(name) (*(void**) &gl->name = glesProc(g->gles, "gl" #name), gl->name != NULL)
-	return GLFN(GenFramebuffers) && GLFN(BindFramebuffer) && GLFN(BlitFramebuffer) && GLFN(FramebufferTexture2D) && GLFN(FramebufferRenderbuffer) &&
-	       GLFN(CheckFramebufferStatus) && GLFN(DeleteFramebuffers) && GLFN(GenRenderbuffers) && GLFN(DeleteRenderbuffers) && GLFN(BindRenderbuffer) &&
-	       GLFN(RenderbufferStorage) && GLFN(GenTextures) && GLFN(DeleteTextures) && GLFN(BindTexture) && GLFN(ActiveTexture) &&
-	       GLFN(TexImage2D) && GLFN(TexSubImage2D) && GLFN(TexParameteri) && GLFN(Viewport) && GLFN(Scissor) && GLFN(Enable) &&
-	       GLFN(Disable) && GLFN(ClearColor) && GLFN(ClearDepthf) && GLFN(Clear) && GLFN(DepthFunc) && GLFN(DepthMask) &&
-	       GLFN(BlendFunc) && GLFN(BlendFuncSeparate) && GLFN(BlendEquationSeparate) && GLFN(BlendColor) && GLFN(PolygonOffset) && GLFN(StencilFunc) && GLFN(StencilOp) && GLFN(ColorMask) && GLFN(ClearStencil) && GLFN(GetString) && GLFN(GetIntegerv) && GLFN(ReadPixels) && GLFN(PixelStorei) && GLFN(CreateShader) &&
-	       GLFN(ShaderSource) && GLFN(CompileShader) && GLFN(GetShaderiv) && GLFN(GetShaderInfoLog) && GLFN(DeleteShader) &&
-	       GLFN(CreateProgram) && GLFN(AttachShader) && GLFN(LinkProgram) && GLFN(GetProgramiv) && GLFN(GetProgramInfoLog) &&
-	       GLFN(UseProgram) && GLFN(DeleteProgram) && GLFN(GetUniformLocation) && GLFN(Uniform1i) && GLFN(Uniform1f) &&
-	       GLFN(Uniform2f) && GLFN(Uniform4f) && GLFN(Uniform4iv) && GLFN(GenVertexArrays) && GLFN(BindVertexArray) &&
-	       GLFN(GenBuffers) && GLFN(BindBuffer) && GLFN(BufferData) && GLFN(MapBufferRange) && GLFN(UnmapBuffer) && GLFN(VertexAttribPointer) && GLFN(VertexAttribIPointer) &&
-	       GLFN(EnableVertexAttribArray) && GLFN(DrawArrays) && GLFN(Flush);
-#undef GLFN
-}
-
-// ---- Shaders
-
-static const char vertexSource[] =
-	"#version 300 es\n"
-	"layout(location = 0) in vec4 aPos;\n"
-	"layout(location = 1) in vec4 aShade;\n"
-	"layout(location = 2) in vec2 aTex;\n"
-	"layout(location = 3) in uint aSeq;\n"
-	"uniform vec2 uSize;\n"
-	"uniform int uPersp;\n"
-	"out vec4 vShade;\n"
-	"out vec3 vTex;\n"
-	"flat out uint vSeq;\n"
-	"void main() {\n"
-	"	vSeq = aSeq;\n"
-	// Depth as the RDP's 18 bits over a cleared pixel's 0x3FFFF (the corners' z is 15.3 over 0x7FFF).
-	"	gl_Position = vec4(aPos.x / uSize.x * 2.0 - 1.0, aPos.y / uSize.y * 2.0 - 1.0, aPos.z * (262136.0 / 262143.0) * 2.0 - 1.0, 1.0);\n"
-	"	float q = uPersp != 0 ? aPos.w : 1.0;\n"
-	"	vShade = aShade;\n"
-	"	vTex = vec3(aTex * q, q);\n"
-	"}\n";
-
-// Texture addressing as the RDP does it (rdp.c wrapCoord, sample): tile = shiftS, shiftT, sl, tl,
-// sh, th, cmS, cmT, maskS, maskT, bilinear, unused. The RDP's coordinates are fixed point: a little
-// bias keeps interpolation just under a whole step from flooring to the one before.
-static const char fragmentHead[] =
-	"#version 300 es\n"
-	"precision highp float;\n"
-	"precision highp int;\n"
-	"in vec4 vShade;\n"
-	"in vec3 vTex;\n"
-	"flat in uint vSeq;\n"
-	"uniform vec4 uPrim, uEnv, uFog, uBlend, uLastCombined;\n"
-	"uniform float uPrimLod, uPrimDepth;\n"
-	"uniform vec2 uK;\n"
-	"uniform int uPersp, uScale;\n"
-	"uniform ivec4 uTile[24], uImage[8];\n"
-	"uniform highp sampler2D uTex0, uTex1, uTex2, uTex3, uTex4, uTex5, uTex6, uTex7;\n"
-	"out vec4 oColor;\n"
-	"vec3 e8(vec3 v) { return floor(v * 255.0 + 0.5); }\n"
-	// rdp.c's clamp9: the combiner keeps 9 bits; 0x100-0x17F saturate, 0x180-0x1FF are negative.
-	"vec4 clamp9(vec4 v) { v = mod(v, 512.0); return mix(mix(v, vec4(255.0), step(256.0, v)), vec4(0.0), step(384.0, v)); }\n"
-	"float e8(float v) { return floor(v * 255.0 + 0.5); }\n"
-	// The first of two cycles' 9-bit result as the second cycle takes it (rdp.c ext9 for its A, B and
-	// D, sign9 for its multiplier).
-	"vec3 x9(vec3 v) { v = floor(v * 255.0 + 0.5); return v - 512.0 * step(384.0, v); }\n"
-	"float x9(float v) { v = floor(v * 255.0 + 0.5); return v - 512.0 * step(384.0, v); }\n"
-	"vec3 s9(vec3 v) { v = floor(v * 255.0 + 0.5); return v - 512.0 * step(256.0, v); }\n"
-	"float s9(float v) { v = floor(v * 255.0 + 0.5); return v - 512.0 * step(256.0, v); }\n"
-	// A texel and the one after it on each axis (the coordinate a whole texel on, as the filter takes
-	// it): s0, s1, t0, t1, and the fractions of the first; clamped as rdp.c does (below 0 to 0, else to
-	// at most the last, whatever that is). Both axes at once (c, shift, lo, hi, cm and mask hold each
-	// axis's), the choices made by multiplying, so that the compiler sees one piece of code.
-	"ivec4 wrapCoords(ivec2 c, ivec2 shift, ivec2 lo, ivec2 hi, ivec2 cm, ivec2 mask, out ivec2 frac) {\n"
-	"	ivec2 down = ivec2(lessThan(shift, ivec2(11))), up = (16 - shift) * (1 - down);\n"
-	"	c = (c >> (shift * down)) << up;\n"
-	"	ivec2 step = ivec2(32) << up;\n"
-	"	c -= lo << 3;\n"
-	"	ivec4 p = ivec4(c.x, c.x + step.x, c.y, c.y + step.y);\n"
-	"	ivec4 limit = min(p, ((hi - lo) << 3).xxyy) * ivec4(greaterThanEqual(p, ivec4(0)));\n"
-	"	ivec4 m = mask.xxyy, has = ivec4(notEqual(m, ivec4(0)));\n"
-	"	ivec4 clampIt = max(ivec4(notEqual(cm.xxyy & 2, ivec4(0))), 1 - has);\n"
-	"	p += (limit - p) * clampIt;\n"
-	"	frac = p.xz & 31;\n"
-	"	ivec4 i = p >> 5;\n"
-	"	i ^= -((i >> m) & 1) * (ivec4(notEqual(cm.xxyy & 1, ivec4(0))) * has);\n"
-	"	return i + ((i & ((ivec4(1) << m) - 1)) - i) * has;\n"
-	"}\n"
-	// Rows past the image's period (TMEM wrapping) are the ones that many before: the remainder in
-	// float, one off at most, put right (the GPU has no integer divide).
-	"ivec4 rowWrap(ivec4 j, int period) {\n"
-	"	j -= ivec4(vec4(j) / float(period)) * period;\n"
-	"	return j + ivec4(lessThan(j, ivec4(0))) * period - ivec4(greaterThanEqual(j, ivec4(period))) * period;\n"
-	"}\n"
-
-	// The RDP's divide (rdp.c texCoords): w's top 15 bits normalized, a table's reciprocal, the
-	// products saturating outside 16 bits.
-	"const ivec2 rcpTable[64] = ivec2[64](\n"
-	"	ivec2(0x4000, -1008), ivec2(0x3f04, -976), ivec2(0x3e10, -952), ivec2(0x3d22, -920), ivec2(0x3c3c, -892), ivec2(0x3b5d, -872),\n"
-	"	ivec2(0x3a83, -840), ivec2(0x39b1, -820), ivec2(0x38e4, -800), ivec2(0x381c, -776), ivec2(0x375a, -756), ivec2(0x369d, -736),\n"
-	"	ivec2(0x35e5, -716), ivec2(0x3532, -700), ivec2(0x3483, -680), ivec2(0x33d9, -664), ivec2(0x3333, -648), ivec2(0x3291, -628),\n"
-	"	ivec2(0x31f4, -620), ivec2(0x3159, -600), ivec2(0x30c3, -588), ivec2(0x3030, -572), ivec2(0x2fa1, -560), ivec2(0x2f15, -548),\n"
-	"	ivec2(0x2e8c, -536), ivec2(0x2e06, -524), ivec2(0x2d83, -512), ivec2(0x2d03, -500), ivec2(0x2c86, -492), ivec2(0x2c0b, -480),\n"
-	"	ivec2(0x2b93, -468), ivec2(0x2b1e, -460), ivec2(0x2aab, -452), ivec2(0x2a3a, -440), ivec2(0x29cc, -432), ivec2(0x2960, -424),\n"
-	"	ivec2(0x28f6, -416), ivec2(0x288e, -408), ivec2(0x2828, -400), ivec2(0x27c4, -392), ivec2(0x2762, -384), ivec2(0x2702, -376),\n"
-	"	ivec2(0x26a4, -368), ivec2(0x2648, -364), ivec2(0x25ed, -356), ivec2(0x2594, -348), ivec2(0x253d, -344), ivec2(0x24e7, -340),\n"
-	"	ivec2(0x2492, -332), ivec2(0x243f, -324), ivec2(0x23ee, -320), ivec2(0x239e, -316), ivec2(0x234f, -308), ivec2(0x2302, -304),\n"
-	"	ivec2(0x22b6, -296), ivec2(0x226c, -296), ivec2(0x2222, -288), ivec2(0x21da, -284), ivec2(0x2193, -280), ivec2(0x214d, -276),\n"
-	"	ivec2(0x2108, -268), ivec2(0x20c5, -268), ivec2(0x2082, -260), ivec2(0x2041, -260));\n"
-	"int rdpDivide(int st, int w, bool carry, int shift, int rcp) {\n"
-	"	if (carry) return 0x7FFF;\n"
-	"	int prod = int(uint(st) * uint(rcp));\n"
-	"	int mask = ((1 << 30) - 1) & -((1 << 29) >> shift);\n"
-	"	int outside = prod & mask;\n"
-	"	if (outside != mask && outside != 0) {\n"
-	"		int shifted = shift != 14 ? prod >> (13 - shift) : prod;\n"
-	"		return (shifted & (1 << 29)) == 0 ? 0x7FFF : -0x8000;\n"
-	"	}\n"
-	"	return shift != 14 ? prod >> (13 - shift) : int(uint(prod) << 1);\n"
-	"}\n"
-	"ivec2 texCoord() {\n"
-	"	vec3 top = vTex - 0.5 * dFdx(vTex) - 0.5 * dFdy(vTex);\n"
-	"	int s, tt;\n"
-	"	if (uPersp != 0) {\n"
-	"		int w = int(floor(top.z * 32767.0));\n"
-	"		bool carry = w <= 0;\n"
-	"		w &= 0x7FFF;\n"
-	// The top bit from the float's exponent (0 has no bit: the largest shift).
-	"		int shift = min(14 - ((floatBitsToInt(float(w)) >> 23) - 127), 14);\n"
-	"		int norm = (w << shift) & 0x3FFF;\n"
-	"		ivec2 e = rcpTable[norm >> 8];\n"
-	"		int rcp = ((e.y * (norm & 0xFF)) >> 10) + e.x;\n"
-	"		s = rdpDivide(int(floor(top.x * 32.0 + 0.01)), w, carry, shift, rcp);\n"
-	"		tt = rdpDivide(int(floor(top.y * 32.0 + 0.01)), w, carry, shift, rcp);\n"
-	"	} else {\n"
-	"		s = int(floor(top.x * 32.0 + 0.01)), tt = int(floor(top.y * 32.0 + 0.01));\n"
-	"	}\n"
-	"	return ivec2(clamp(s, -0x10000, 0xFFFF), clamp(tt, -0x10000, 0xFFFF));\n"
-	"}\n"
-	// Shader Accuracy Fast: the divide in floats (the RDP's comes to s * 2^15 / w, w being q * 2^15).
-	"vec2 texCoordFloat() {\n"
-	"	vec3 top = vTex - 0.5 * dFdx(vTex) - 0.5 * dFdy(vTex);\n"
-	"	return top.xy * 32.0 / (uPersp != 0 ? top.z : 1.0);\n"
-	"}\n"
-	"ivec2 texCoordSimple() {\n"
-	"	return ivec2(clamp(floor(texCoordFloat() + 0.01), -65536.0, 65535.0));\n"
-	"}\n"
-	// The tile's four texels by the filter (s0 t0, s1 t0, s0 t1, s1 t1) where the image has them: a
-	// column past the fold is the row two on per fold, then rows wrap. Worked out together, as one
-	// piece of code for the compiler however many texels the filter takes.
-	"void tileTexels(ivec4 image, ivec2 s, ivec2 tt, out ivec4 x, out ivec4 y) {\n"
-	"	ivec4 ss = s.xyxy, ts = tt.xxyy;\n"
-	"	if (image.z < 0) {\n"
-	"		ivec4 i = (ts * -image.z + ss) & (image.w - 1);\n"
-	"		x = i & 63, y = (ts & 1) * (image.w >> 6) + (i >> 6);\n"
-	"		return;\n"
-	"	}\n"
-	"	if (image.z != 0) {\n"
-	"		ivec4 q = ivec4(vec4(ss) / float(image.z));\n"
-	"		q += ivec4(greaterThanEqual(ss - q * image.z, ivec4(image.z))) - ivec4(lessThan(ss - q * image.z, ivec4(0)));\n"
-	"		ss -= q * image.z;\n"
-	"		ts += 2 * q;\n"
-	"	}\n"
-	"	if (image.w != 0) ts = rowWrap(ts, image.w);\n"
-	"	x = ss, y = ts;\n"
-	"}\n"
-	// The places of a tile's four texels around st and the fractions between them.
-	"void tileAddress(ivec4 a, ivec4 b, ivec4 c, ivec4 image, ivec2 st, out ivec4 x4, out ivec4 y4, out ivec2 f) {\n"
-	"	ivec4 w = wrapCoords(st, a.xy, a.zw, b.xy, b.zw, c.xy, f);\n"
-	"	tileTexels(image, clamp(w.xy, 0, image.x - 1), clamp(w.zw, 0, image.y - 1), x4, y4);\n"
-	"}\n"
-	// The RDP's filter over three of the four texels by the fractions (Texture Filtering Smooth: all
-	// four, as GPUs filter).
-	"vec4 tileFilter(vec4 c0, vec4 c1, vec4 c2, vec4 c3, ivec2 f) {\n"
-	"	float x = float(f.x) / 32.0, y = float(f.y) / 32.0;\n"
-	"	if (TEX_FILTER == 1) return mix(mix(c0, c1, x), mix(c2, c3, x), y);\n"
-	"	if (f.x + f.y < 32) return c0 + (c1 - c0) * x + (c2 - c0) * y;\n"
-	"	return c3 + (c2 - c3) * (1.0 - x) + (c1 - c3) * (1.0 - y);\n"
-	"}\n"
-	"vec4 sampleTile(sampler2D t, ivec4 a, ivec4 b, ivec4 c, ivec4 image, ivec2 st) {\n"
-	"	ivec4 x4, y4;\n"
-	"	ivec2 f;\n"
-	"	tileAddress(a, b, c, image, st, x4, y4, f);\n"
-	"	vec4 c0 = texelFetch(t, ivec2(x4.x, y4.x), 0);\n"
-	"	if (c.z == 0 || TEX_FILTER == 2) return c0;\n"
-	"	return tileFilter(c0, texelFetch(t, ivec2(x4.y, y4.y), 0), texelFetch(t, ivec2(x4.z, y4.z), 0), texelFetch(t, ivec2(x4.w, y4.w), 0), f);\n"
-	"}\n"
-	// FLE: a tile the GPU's sampler wraps and filters (c.w set) sampled by it at the texel the RDP's
-	// coordinate falls on (half a texel on to filter as the RDP does); else as the RDP does.
-	"vec4 sampleFast(sampler2D t, ivec4 a, ivec4 b, ivec4 c, ivec4 image, vec2 stf, ivec2 st) {\n"
-	"	if (c.w == 0 || TEX_FILTER == 2) return sampleTile(t, a, b, c, image, st);\n"
-	"	vec2 scale = vec2(a.x < 11 ? 1.0 / float(1 << a.x) : float(1 << (16 - a.x)), a.y < 11 ? 1.0 / float(1 << a.y) : float(1 << (16 - a.y)));\n"
-	"	vec2 texel = (stf * scale - vec2(a.zw) * 8.0) / 32.0 + (c.z != 0 ? 0.5 : 0.001);\n"
-	"	return texture(t, texel / vec2(image.xy));\n"
-	"}\n";
+// ---- Programs
 
 // modes: cycle type (bits 0-1), alpha compare (2), textured (3), shaded (4), the RDP's dither in
 // the shader (5) with the Bayer matrix (6) or noise (31) into a 16-bit image (7), the blender's first
@@ -701,127 +368,6 @@ enum {
 	MODE_CVG_ALPHA = 1 << 26, MODE_ALPHA_CVG = 1 << 27, MODE_BLEND_COLOR = 1 << 28, MODE_BLEND_MEMORY_FIRST = 1 << 29, MODE_BLEND_CONSTANT = 1 << 30,
 	MODE_NOISE = 1u << 31,
 };
-
-static const char* rgbInput(int which, int sel) {
-	static const char* common[6] = { "combined.rgb", "tex0.rgb", "tex1.rgb", "uPrim.rgb", "shade.rgb", "uEnv.rgb" };
-	if (sel < 6) {
-		return common[sel];
-	}
-	if (which == 2) {
-		static const char* mul[10] = { "vec3(0.0)", "vec3(combined.a)", "vec3(tex0.a)", "vec3(tex1.a)", "vec3(uPrim.a)", "vec3(shade.a)",
-		                               "vec3(uEnv.a)", "vec3(lodFrac)", "vec3(uPrimLod)", "vec3(uK.y)" };
-		return sel < 16 ? mul[sel - 6] : "vec3(0.0)";
-	}
-	if (which == 0 && sel == 7) {
-		return "noise()";
-	}
-	// K4 and K5, the color conversion's last two (Conker's mouth).
-	if (which == 1 && sel == 7) {
-		return "vec3(uK.x)";
-	}
-	return (which == 0 || which == 3) && sel == 6 ? "vec3(1.0)" : "vec3(0.0)";
-}
-
-static const char* alphaInput(int sel, bool multiplier) {
-	static const char* common[6] = { "combined.a", "tex0.a", "tex1.a", "uPrim.a", "shade.a", "uEnv.a" };
-	if (sel == 0 && multiplier) {
-		return "lodFrac";
-	}
-	if (sel < 6) {
-		return common[sel];
-	}
-	return sel == 6 ? (multiplier ? "uPrimLod" : "1.0") : "0.0";
-}
-
-// An input as the combiner's integer: 0-255, and 256 for one.
-static const char* input8(char* out, size_t size, const char* input) {
-	if (!strcmp(input, "vec3(1.0)") || !strcmp(input, "1.0")) {
-		snprintf(out, size, "%s", input[0] == 'v' ? "vec3(256.0)" : "256.0");
-	} else {
-		snprintf(out, size, "e8(%s)", input);
-	}
-	return out;
-}
-
-// One combiner cycle as GLSL, in the RDP's integers: ((a - b) * m + d * 256 + 128) / 256 for color and
-// alpha, kept in 9 bits and saturated as the RDP does; simple, in floats clamped to 0-1. The first of
-// two cycles (first) leaves its 9 bits as they are, for the second to read sign-extended.
-static void cycleSource(char* out, size_t size, uint64_t c, int cycle, bool simple, bool first, bool afterFirst) {
-	int a = cycle ? (c >> 37) & 15 : (c >> 52) & 15, m = cycle ? (c >> 32) & 31 : (c >> 47) & 31;
-	int b = cycle ? (c >> 24) & 15 : (c >> 28) & 15, d = cycle ? (c >> 6) & 7 : (c >> 15) & 7;
-	int aa = cycle ? (c >> 21) & 7 : (c >> 44) & 7, ab = cycle ? (c >> 3) & 7 : (c >> 12) & 7;
-	int am = cycle ? (c >> 18) & 7 : (c >> 41) & 7, ad = cycle ? c & 7 : (c >> 9) & 7;
-	if (simple) {
-		snprintf(out, size, "	combined = clamp(vec4((%s - %s) * %s, (%s - %s) * %s) + vec4(%s, %s), 0.0, 1.0);\n", rgbInput(0, a), rgbInput(1, b),
-		         rgbInput(2, m), alphaInput(aa, false), alphaInput(ab, false), alphaInput(am, true), rgbInput(3, d), alphaInput(ad, false));
-		return;
-	}
-	char in[8][64];
-	input8(in[0], 64, rgbInput(0, a)), input8(in[1], 64, rgbInput(1, b)), input8(in[2], 64, rgbInput(2, m));
-	input8(in[3], 64, alphaInput(aa, false)), input8(in[4], 64, alphaInput(ab, false)), input8(in[5], 64, alphaInput(am, true));
-	input8(in[6], 64, rgbInput(3, d)), input8(in[7], 64, alphaInput(ad, false));
-	for (int k = 0; k < 8 && afterFirst; ++k) {
-		if (!strncmp(in[k], "e8(combined", 11) || !strncmp(in[k], "e8(vec3(combined", 16)) {
-			memcpy(in[k], k == 2 || k == 5 ? "s9" : "x9", 2);
-		}
-	}
-	snprintf(out, size, first ? "	combined = mod(floor((vec4((%s - %s) * %s, (%s - %s) * %s) + vec4(%s, %s) * 256.0 + 128.0) / 256.0), 512.0) / 255.0;\n"
-	                          : "	combined = clamp9(floor((vec4((%s - %s) * %s, (%s - %s) * %s) + vec4(%s, %s) * 256.0 + 128.0) / 256.0)) / 255.0;\n",
-	         in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7]);
-}
-
-// The blender's P and A for a cycle (pixel, memory, blend color, fog): P as the color and A as the
-// alpha the GPU's blending then uses with memory.
-// The blender's inputs for one cycle's selections (P | A << 2 | M << 4 | B << 6): the pixel, memory
-// (which the shader can't read: the pixel stands in), the blend color or fog for P and M; the pixel
-// alpha, fog alpha, shade alpha or 0 for A; 1 - A, memory alpha (taken as 1), 1 or 0 for B.
-static const char* blendColorInput(int sel) {
-	static const char* inputs[4] = { "combined.rgb", "combined.rgb", "uBlend.rgb", "uFog.rgb" };
-	return inputs[sel & 3];
-}
-
-static const char* blendAlphaInput(int sel) {
-	static const char* inputs[4] = { "combined.a", "uFog.a", "shade.a", "0.0" };
-	return inputs[sel & 3];
-}
-
-// The blender's factors as the RDP takes them, from alpha a (scaled by keep): a's top 5 bits (fa) for
-// P, and B's top 5 bits plus one (fb1) for M, over 32 (memory alpha taken as 1). With the pixel's alpha
-// as A, 1 - A as B and the pixel opaque, P passes (reject).
-static void blendFactors(char* out, size_t size, int sel, const char* keep) {
-	static const char* b[4] = { "floor((255.0 - blendA8) / 8.0) + 1.0", "32.0", "32.0", "1.0" };
-	bool rejects = !((sel >> 2) & 3) && !((sel >> 6) & 3);
-	snprintf(out, size, "float blendA8 = floor(%s * %s * 255.0 + 0.5); float fa = floor(blendA8 / 8.0), fb1 = %s; float reject = %s; "
-	         "float blendA = mix(fa / 32.0, 1.0, reject), blendB = mix(fb1 / 32.0, 0.0, reject);",
-	         blendAlphaInput(sel >> 2), keep, b[(sel >> 6) & 3], rejects ? "blendA8 >= 255.0 ? 1.0 : 0.0" : "0.0");
-}
-
-// P * A + M * B into combined.rgb, in the RDP's integers.
-static void blendFormula(char* out, size_t size, int sel) {
-	char factors[384];
-	blendFactors(factors, sizeof(factors), sel, "1.0");
-	snprintf(out, size, "	{ %s combined.rgb = mix(clamp(floor((e8(%s) * fa + e8(%s) * fb1) / 32.0), 0.0, 255.0) / 255.0, %s, reject); }\n", factors,
-	         blendColorInput(sel), blendColorInput(sel >> 4), blendColorInput(sel));
-}
-
-// With the image's pixel (mem): the blender's P and M, and one cycle of rdp.c blendColor in its
-// integers (5-bit factors; memory alpha taken as whole, its factor shift as none). The last cycle
-// passes P where the pixel is opaque with the pixel's alpha and 1 - A.
-static const char* fetchColorInput(int sel) {
-	static const char* inputs[4] = { "combined.rgb", "mem", "uBlend.rgb", "uFog.rgb" };
-	return inputs[sel & 3];
-}
-
-static void fetchBlend(char* out, size_t size, int sel, bool last) {
-	static const char* b[4] = { "floor((255.0 - a8) / 8.0) + 1.0", "32.0", "32.0", "1.0" };
-	bool rejects = last && !((sel >> 2) & 3) && !((sel >> 6) & 3);
-	snprintf(out, size,
-	         "	{ float a8 = floor(clamp(%s, 0.0, 1.0) * 255.0 + 0.5), fa = floor(a8 / 8.0)%s, fb1 = %s;\n"
-	         "	vec3 o = mod(floor((e8(%s) * fa + e8(%s) * fb1) / 32.0), 256.0) / 255.0;\n"
-	         "	combined.rgb = %s; }\n",
-	         blendAlphaInput(sel >> 2), ((sel >> 6) & 3) == 1 ? " - mod(floor(a8 / 8.0), 4.0)" : "", b[(sel >> 6) & 3], fetchColorInput(sel),
-	         fetchColorInput(sel >> 4), rejects ? "a8 >= 255.0 ? combined.rgb : o" : "o");
-}
 
 // Whether the cycle the RDP runs first (the second-cycle equation in one-cycle mode) reads COMBINED,
 // which there is the previous pixel's output.
@@ -836,680 +382,80 @@ static bool readsCombined(uint64_t c, int cycleType) {
 	return !a || !b || !m || m == 7 || !d || !aa || !ab || !ad;
 }
 
-static GLuint compile(struct Glr* g, GLenum type, const char* source) {
-	struct Gl* gl = &g->gl;
-	GLuint s = gl->CreateShader(type);
-	gl->ShaderSource(s, 1, &source, NULL);
-	gl->CompileShader(s);
-	GLint ok = 0;
-	gl->GetShaderiv(s, GL_COMPILE_STATUS, &ok);
-	if (!ok) {
-		char log[1024];
-		gl->GetShaderInfoLog(s, sizeof(log), NULL, log);
-		fprintf(stderr, "GL renderer: shader: %s\n", log);
-		gl->DeleteShader(s);
-		return 0;
-	}
-	return s;
-}
-
 // The tiles the level of detail picks from: the primitive's and its levels', with detail one more.
 static int lodLevels(int maxLevel, bool detail) {
 	int const levels = maxLevel + (detail ? 2 : 1);
 	return levels < LEVELS ? levels : LEVELS;
 }
 
-// What every program starts with: the declarations and helpers, the image's pixel to blend with
-// (framebuffer fetch or a copy) and rdp.c's noise: a hash of the pixel (at the RDP's resolution), the
-// primitive's number and what it is for (the combiner's channels 0-2, the dither 4).
-static void sourceHead(struct Glr* g, char* source, size_t size) {
-	if (g->fetch && !g->barrier) {
-		// The image's pixel in oColor before the shader writes it.
-		const char* out = strstr(fragmentHead, "out vec4 oColor;");
-		snprintf(source, size, "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\n#define TEX_FILTER %d\n%.*sinout%s",
-		         g->filter, (int) (out - fragmentHead - strlen("#version 300 es\n")), fragmentHead + strlen("#version 300 es\n"), out + 3);
-	} else {
-		snprintf(source, size, "#version 300 es\n#define TEX_FILTER %d\n%s%s", g->filter, fragmentHead + strlen("#version 300 es\n"),
-		         g->barrier ? "uniform highp sampler2D uMemory;\n" : "");
-	}
-	strcat(source,
-	       "uint pixelNoise(uint tag) {\n"
-	       "	uvec2 p = uvec2(gl_FragCoord.xy) / uint(uScale);\n"
-	       "	uint h = p.x * 0x9E3779B1u ^ p.y * 0x85EBCA77u ^ vSeq * 0xC2B2AE3Du ^ tag;\n"
-	       "	h ^= h >> 15;\n"
-	       "	h *= 0x2C1B3C6Du;\n"
-	       "	return h ^ (h >> 12);\n"
-	       "}\n"
-	       "vec3 noise() { return vec3(float((pixelNoise(0u) & 7u) << 6 | 32u) / 255.0); }\n");
+// Picks draw.frag's build for a key's modes: with DEPTH if it writes the primitive's depth (and for the
+// program for any key, which can), and with FETCH if the shader blends.
+static GfxProgram* drawProgram(struct Glr* g, uint32_t modes, bool any) {
+	return g->draw[(g->fetch ? 2 : 0) | (any || (modes & MODE_PRIM_DEPTH) ? 1 : 0)];
 }
 
-static void programUniforms(struct Glr* g, struct Program* pr);
-
-// A program compiled and linked without waiting for either (GL_KHR_parallel_shader_compile: the GPU's
-// threads make it; programDone tells when it is made). 0 if GL refused at once.
-static GLuint programLater(struct Glr* g, const char* source) {
-	struct Gl* gl = &g->gl;
-	GLuint const fs = gl->CreateShader(GL_FRAGMENT_SHADER);
-	gl->ShaderSource(fs, 1, &source, NULL);
-	gl->CompileShader(fs);
-	GLuint const p = gl->CreateProgram();
-	glesKeepable(g->gles, p);
-	gl->AttachShader(p, g->vertexShader);
-	gl->AttachShader(p, fs);
-	gl->LinkProgram(p);
-	gl->DeleteShader(fs);
-	return p;
+// The vertex layout (vertex()'s floats): the position, depth and 1/w, then the shade, the texture
+// coordinates and the primitive's number.
+static void vertexState(struct GfxState* s) {
+	s->stride = VERTEX_FLOATS * 4;
+	s->attributes[0] = (struct GfxVertexAttribute) { GFX_FLOAT4, 0, 0 };
+	s->attributes[1] = (struct GfxVertexAttribute) { GFX_FLOAT4, 1, 16 };
+	s->attributes[2] = (struct GfxVertexAttribute) { GFX_FLOAT2, 2, 32 };
+	s->attributes[3] = (struct GfxVertexAttribute) { GFX_UINT, 3, 40 };
 }
 
-// Whether a program linked in the background is made; made, it is kept as the others are (its binary
-// with the cache) or, failed, dropped (program 0).
-static bool programDone(struct Glr* g, struct Program* pr) {
-	struct Gl* gl = &g->gl;
-	GLint done = 0, ok = 0;
-	gl->GetProgramiv(pr->program, 0x91B1, &done);
-	if (!done) {
-		return false;
-	}
-	gl->GetProgramiv(pr->program, GL_LINK_STATUS, &ok);
-	if (ok) {
-		glesKeepProgram(g->gles, pr->program, vertexSource, pr->source);
-		programUniforms(g, pr);
-	} else {
-		char log[1024];
-		gl->GetProgramInfoLog(pr->program, sizeof(log), NULL, log);
-		fprintf(stderr, "GL renderer: program: %s\n", log);
-		gl->DeleteProgram(pr->program);
-		pr->program = 0;
-	}
-	free(pr->source);
-	pr->source = NULL;
-	pr->pending = false;
-	return true;
+// Whether a key's blender in the shader (with FETCH) reads the image's pixel, that is, uses memory as P
+// or M in a cycle it runs. Most don't, since an opaque surface just passes on what it combined. Their
+// pipelines are made without rasterization order, which on a tiler drawing straight to memory makes each
+// primitive wait for the ones it overlaps. On Turnip at 2x, OoT ran much slower that way than without
+// fetch.
+static bool readsMemory(uint32_t modes) {
+	int const cycleType = (int) (modes & MODE_CYCLE), first = (int) (modes >> 8) & 0xFF, last = (int) (modes >> 16) & 0xFF;
+	bool const blends = modes & (MODE_BLEND | MODE_BLEND_COLOR | MODE_BLEND_MEMORY_FIRST);
+	return cycleType < 2 && ((cycleType == 1 && ((first & 3) == 1 || ((first >> 4) & 3) == 1)) || (last & 3) == 1 || (blends && ((last >> 4) & 3) == 1));
 }
 
-// Whether the program for any key is there to draw with.
-static bool anyReady(struct Glr* g) {
-	if (g->anyMade && g->any.pending && programDone(g, &g->any) && !g->any.program) {
-		g->anyMade = false;
+// The layout the targets' passes draw into, for making pipelines ahead of time.
+static const struct GfxLayout targetLayout = { { GFX_FORMAT_RGBA8 }, GFX_FORMAT_DEPTH_STENCIL, 1 };
+
+// The state a key is most likely drawn with (blend as its modes say, depth tested and written), used to
+// make its pipeline ahead of time.
+static void keyState(const struct Glr* g, const struct Program* pr, struct GfxState* s) {
+	memset(s, 0, sizeof *s);
+	vertexState(s);
+	s->depthTest = s->depthWrite = true, s->depthCompare = GFX_LESS_EQUAL;
+	if ((pr->key.modes & MODE_BLEND) && !g->fetch) {
+		int const b = (int) (pr->key.modes >> 22) & 3;
+		s->blend = true, s->colorOp = s->alphaOp = GFX_ADD;
+		s->colorSrc = s->alphaSrc = s->alphaDst = GFX_ONE;
+		s->colorDst = b == 0 ? GFX_ONE_MINUS_SRC_ALPHA : b == 3 ? GFX_ZERO : GFX_ONE;
 	}
-	return g->anyMade && !g->any.pending;
+	memcpy(s->specs, pr->specs, sizeof pr->specs);
+	s->specs[5] = g->variant;
+	s->noFetch = !readsMemory(pr->key.modes);
 }
 
-// The program for any key, which draws while a key's own program is made: the same code as program()
-// writes, its choices made from uKey (the combine mode's high and low words, the modes, the level of
-// detail) and uKeyFlags (whether the first cycle reads the last COMBINED, the alpha dither, the
-// alpha compare against noise) instead of written in.
-static const char anyBody[] =
-	"uniform ivec4 uKey, uKeyFlags;\n"
-	"vec4 combined, tex0, tex1, shade;\n"
-	"vec3 mem;\n"
-	"float lodFrac;\n"
-	"const int bayer[16] = int[16](0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2);\n"
-	"const int magic[16] = int[16](0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0);\n"
-	"vec4 levelTexel(int k, ivec2 p) {\n"
-	"	if (k == 0) return texelFetch(uTex0, p, 0);\n"
-	"	if (k == 1) return texelFetch(uTex1, p, 0);\n"
-	"	if (k == 2) return texelFetch(uTex2, p, 0);\n"
-	"	if (k == 3) return texelFetch(uTex3, p, 0);\n"
-	"	if (k == 4) return texelFetch(uTex4, p, 0);\n"
-	"	if (k == 5) return texelFetch(uTex5, p, 0);\n"
-	"	if (k == 6) return texelFetch(uTex6, p, 0);\n"
-	"	return texelFetch(uTex7, p, 0);\n"
-	"}\n"
-	"vec4 sampleLevel(int k, int levels, ivec2 st) {\n"
-	"	k = clamp(k, 0, levels - 1);\n"
-	"	ivec4 c = uTile[3 * k + 2], x4, y4;\n"
-	"	ivec2 f;\n"
-	"	tileAddress(uTile[3 * k], uTile[3 * k + 1], c, uImage[k], st, x4, y4, f);\n"
-	"	vec4 c0 = levelTexel(k, ivec2(x4.x, y4.x));\n"
-	"	if (c.z == 0 || TEX_FILTER == 2) return c0;\n"
-	"	return tileFilter(c0, levelTexel(k, ivec2(x4.y, y4.y)), levelTexel(k, ivec2(x4.z, y4.z)), levelTexel(k, ivec2(x4.w, y4.w)), f);\n"
-	"}\n"
-	// rgbInput, alphaInput and input8.
-	"vec3 rgbIn(int which, int sel) {\n"
-	"	if (sel == 0) return combined.rgb;\n"
-	"	if (sel == 1) return tex0.rgb;\n"
-	"	if (sel == 2) return tex1.rgb;\n"
-	"	if (sel == 3) return uPrim.rgb;\n"
-	"	if (sel == 4) return shade.rgb;\n"
-	"	if (sel == 5) return uEnv.rgb;\n"
-	"	if (which == 2) {\n"
-	"		if (sel == 7) return vec3(combined.a);\n"
-	"		if (sel == 8) return vec3(tex0.a);\n"
-	"		if (sel == 9) return vec3(tex1.a);\n"
-	"		if (sel == 10) return vec3(uPrim.a);\n"
-	"		if (sel == 11) return vec3(shade.a);\n"
-	"		if (sel == 12) return vec3(uEnv.a);\n"
-	"		if (sel == 13) return vec3(lodFrac);\n"
-	"		if (sel == 14) return vec3(uPrimLod);\n"
-	"		if (sel == 15) return vec3(uK.y);\n"
-	"		return vec3(0.0);\n"
-	"	}\n"
-	"	if (which == 0 && sel == 7) return noise();\n"
-	"	if (which == 1 && sel == 7) return vec3(uK.x);\n"
-	"	return (which == 0 || which == 3) && sel == 6 ? vec3(1.0) : vec3(0.0);\n"
-	"}\n"
-	"float alphaIn(int sel, bool multiplier) {\n"
-	"	if (sel == 0) return multiplier ? lodFrac : combined.a;\n"
-	"	if (sel == 1) return tex0.a;\n"
-	"	if (sel == 2) return tex1.a;\n"
-	"	if (sel == 3) return uPrim.a;\n"
-	"	if (sel == 4) return shade.a;\n"
-	"	if (sel == 5) return uEnv.a;\n"
-	"	return sel == 6 ? (multiplier ? uPrimLod : 1.0) : 0.0;\n"
-	"}\n"
-	"vec3 rgb8(int which, int sel, bool afterFirst) {\n"
-	"	if ((which == 0 || which == 3) && sel == 6) return vec3(256.0);\n"
-	"	vec3 v = rgbIn(which, sel);\n"
-	"	if (afterFirst && (sel == 0 || (which == 2 && sel == 7))) return which == 2 ? s9(v) : x9(v);\n"
-	"	return e8(v);\n"
-	"}\n"
-	"float alpha8(int sel, bool multiplier, bool afterFirst) {\n"
-	"	if (sel == 6 && !multiplier) return 256.0;\n"
-	"	float v = alphaIn(sel, multiplier);\n"
-	"	if (afterFirst && sel == 0 && !multiplier) return x9(v);\n"
-	"	return e8(v);\n"
-	"}\n"
-	// cycleSource.
-	"void cycle(int which, bool first, bool afterFirst) {\n"
-	"	uint hi = uint(uKey.x), lo = uint(uKey.y);\n"
-	"	int a = int(which != 0 ? (hi >> 5) & 15u : (hi >> 20) & 15u), m = int(which != 0 ? hi & 31u : (hi >> 15) & 31u);\n"
-	"	int b = int(which != 0 ? (lo >> 24) & 15u : (lo >> 28) & 15u), d = int(which != 0 ? (lo >> 6) & 7u : (lo >> 15) & 7u);\n"
-	"	int aa = int(which != 0 ? (lo >> 21) & 7u : (hi >> 12) & 7u), ab = int(which != 0 ? (lo >> 3) & 7u : (lo >> 12) & 7u);\n"
-	"	int am = int(which != 0 ? (lo >> 18) & 7u : (hi >> 9) & 7u), ad = int(which != 0 ? lo & 7u : (lo >> 9) & 7u);\n"
-	"#if SIMPLE\n"
-	"	combined = clamp(vec4((rgbIn(0, a) - rgbIn(1, b)) * rgbIn(2, m), (alphaIn(aa, false) - alphaIn(ab, false)) * alphaIn(am, true)) +\n"
-	"	                 vec4(rgbIn(3, d), alphaIn(ad, false)), 0.0, 1.0);\n"
-	"#else\n"
-	"	vec4 t = vec4((rgb8(0, a, afterFirst) - rgb8(1, b, afterFirst)) * rgb8(2, m, afterFirst), (alpha8(aa, false, afterFirst) - alpha8(ab, false, afterFirst)) *\n"
-	"	              alpha8(am, true, afterFirst)) + vec4(rgb8(3, d, afterFirst), alpha8(ad, false, afterFirst)) * 256.0 + 128.0;\n"
-	"	combined = first ? mod(floor(t / 256.0), 512.0) / 255.0 : clamp9(floor(t / 256.0)) / 255.0;\n"
-	"#endif\n"
-	"}\n"
-	// The blender's inputs, factors and formulas (blendColorInput ... fetchBlend).
-	"vec3 blendColorIn(int sel) { sel &= 3; return sel < 2 ? combined.rgb : sel == 2 ? uBlend.rgb : uFog.rgb; }\n"
-	"float blendAlphaIn(int sel) { sel &= 3; return sel == 0 ? combined.a : sel == 1 ? uFog.a : sel == 2 ? shade.a : 0.0; }\n"
-	"vec3 fetchColorIn(int sel) { sel &= 3; return sel == 0 ? combined.rgb : sel == 1 ? mem : sel == 2 ? uBlend.rgb : uFog.rgb; }\n"
-	"void blendFactors(int sel, float keep, out float blendA8, out float fa, out float fb1, out float reject, out float blendA, out float blendB) {\n"
-	"	blendA8 = floor(blendAlphaIn(sel >> 2) * keep * 255.0 + 0.5);\n"
-	"	fa = floor(blendA8 / 8.0);\n"
-	"	int b = (sel >> 6) & 3;\n"
-	"	fb1 = b == 0 ? floor((255.0 - blendA8) / 8.0) + 1.0 : b == 3 ? 1.0 : 32.0;\n"
-	"	reject = ((sel >> 2) & 3) == 0 && b == 0 ? (blendA8 >= 255.0 ? 1.0 : 0.0) : 0.0;\n"
-	"	blendA = mix(fa / 32.0, 1.0, reject), blendB = mix(fb1 / 32.0, 0.0, reject);\n"
-	"}\n"
-	"void blendFormula(int sel) {\n"
-	"	float blendA8, fa, fb1, reject, blendA, blendB;\n"
-	"	blendFactors(sel, 1.0, blendA8, fa, fb1, reject, blendA, blendB);\n"
-	"	combined.rgb = mix(clamp(floor((e8(blendColorIn(sel)) * fa + e8(blendColorIn(sel >> 4)) * fb1) / 32.0), 0.0, 255.0) / 255.0, blendColorIn(sel), reject);\n"
-	"}\n"
-	"void fetchBlend(int sel, bool last) {\n"
-	"	float a8 = floor(clamp(blendAlphaIn(sel >> 2), 0.0, 1.0) * 255.0 + 0.5), fa = floor(a8 / 8.0);\n"
-	"	int b = (sel >> 6) & 3;\n"
-	"	if (b == 1) fa -= mod(floor(a8 / 8.0), 4.0);\n"
-	"	float fb1 = b == 0 ? floor((255.0 - a8) / 8.0) + 1.0 : b == 3 ? 1.0 : 32.0;\n"
-	"	vec3 o = mod(floor((e8(fetchColorIn(sel)) * fa + e8(fetchColorIn(sel >> 4)) * fb1) / 32.0), 256.0) / 255.0;\n"
-	"	combined.rgb = last && ((sel >> 2) & 3) == 0 && b == 0 && a8 >= 255.0 ? combined.rgb : o;\n"
-	"}\n"
-	// The dither's matrix value for each channel, or three bits of noise for each.
-	"ivec3 ditherMatrix(uint modes) {\n"
-	"	if ((modes & 0x80000000u) != 0u) {\n"
-	"		uint h = pixelNoise(4u);\n"
-	"		return ivec3(uvec3(h, h >> 3, h >> 6) & 7u);\n"
-	"	}\n"
-	"	ivec2 px = ivec2(gl_FragCoord.xy) / uScale;\n"
-	"	int i = (px.y & 3) * 4 + (px.x & 3);\n"
-	"	return ivec3((modes & 64u) != 0u ? bayer[i] : magic[i]);\n"
-	"}\n"
-	"vec3 dither(vec3 rgb, ivec3 m, bool image16) {\n"
-	"	ivec3 o = ivec3(floor(rgb * 255.0 + 0.5));\n"
-	"	for (int i = 0; i < 3; ++i) if ((o[i] & 7) > m[i]) o[i] = min((o[i] & 0xF8) + 8, 255);\n"
-	"	if (image16) o = (o >> 3) << 3 | o >> 5;\n"
-	"	return vec3(o) / 255.0;\n"
-	"}\n"
-	"void main() {\n"
-	"	uint modes = uint(uKey.z), lod = uint(uKey.w);\n"
-	"	int cycleType = int(modes & 3u), first = int((modes >> 8) & 255u), last = int((modes >> 16) & 255u);\n"
-	"	bool simple = SIMPLE != 0, ditherOn = (modes & 32u) != 0u && !simple, image16 = (modes & 128u) != 0u;\n"
-	"	combined = uKeyFlags.x != 0 ? uLastCombined : vec4(0.0);\n"
-	"#if BARRIER\n"
-	"	oColor = texelFetch(uMemory, ivec2(gl_FragCoord.xy), 0);\n"
-	"#endif\n"
-	"	shade = (modes & 16u) != 0u ? vShade : vec4(0.0);\n"
-	"	lodFrac = 0.0;\n"
-	"	tex0 = vec4(0.0), tex1 = vec4(0.0);\n"
-	"	if ((modes & 8u) != 0u) {\n"
-	"#if FLE\n"
-	"		vec2 stf = texCoordFloat();\n"
-	"		ivec2 st = ivec2(clamp(floor(stf + 0.01), -65536.0, 65535.0));\n"
-	"#elif SIMPLE\n"
-	"		ivec2 st = texCoordSimple();\n"
-	"#else\n"
-	"		ivec2 st = texCoord();\n"
-	"#endif\n"
-	"		int maxLevel = int(lod >> 4) & 7, minLevel = int(lod >> 8) & 31;\n"
-	"		bool sharpen = (lod & 4u) != 0u, detail = (lod & 8u) != 0u;\n"
-	"		int levels = (lod & 2u) != 0u ? min(maxLevel + (detail ? 2 : 1), 8) : 0;\n"
-	"		if (levels == 0) {\n"
-	"#if FLE\n"
-	"			tex0 = sampleFast(uTex0, uTile[0], uTile[1], uTile[2], uImage[0], stf, st);\n"
-	"			tex1 = cycleType == 1 ? sampleFast(uTex1, uTile[3], uTile[4], uTile[5], uImage[1], stf, st) : tex0;\n"
-	"#else\n"
-	"			tex0 = sampleTile(uTex0, uTile[0], uTile[1], uTile[2], uImage[0], st);\n"
-	"			tex1 = cycleType == 1 ? sampleTile(uTex1, uTile[3], uTile[4], uTile[5], uImage[1], st) : tex0;\n"
-	"#endif\n"
-	"		}\n"
-	"		if ((lod & 1u) != 0u) {\n"
-	"			vec2 fst = vec2(st);\n"
-	"			int l = int(max(max(abs(dFdx(fst.x)), abs(dFdx(fst.y))), max(abs(dFdy(fst.x)), abs(dFdy(fst.y)))));\n"
-	"			l = l >= 0x4000 ? (l & 0x3FFF) | 0x4000 : l;\n"
-	"			bool magnify = l < 32;\n"
-	"			int level = 0;\n"
-	"			for (int v = (l >> 5) & 0xFF; !magnify && v > 1; v >>= 1) ++level;\n"
-	"			bool distant = (l & 0x4000) != 0 || maxLevel == 0 || (!magnify && ((l & 0x6000) != 0 || level >= maxLevel));\n"
-	"			int near = !sharpen && !detail ? (distant ? 0xFF : 0) : sharpen ? (max(l, minLevel) << 3) | 0x100 : max(l, minLevel) << 3;\n"
-	"			int far = !sharpen && !detail ? (distant ? 0xFF : ((l << 3) >> level) & 0xFF) : ((l << 3) >> level) & 0xFF;\n"
-	"			int frac = (l & 0x4000) != 0 ? 0xFF : magnify ? near : far;\n"
-	"			lodFrac = float((frac & 0x100) != 0 ? (frac & 0x1FF) - 0x200 : frac) / 255.0;\n"
-	"			if (levels != 0) {\n"
-	"				int t1, t2;\n"
-	"				if (detail) {\n"
-	"					int at = distant ? maxLevel : level;\n"
-	"					t1 = at + (magnify ? 0 : 1), t2 = at + (!distant && !magnify ? 2 : 1);\n"
-	"				} else {\n"
-	"					t1 = distant ? maxLevel : level, t2 = distant || (!sharpen && magnify) ? t1 : t1 + 1;\n"
-	"				}\n"
-	"				tex0 = sampleLevel(t1, levels, st);\n"
-	"				tex1 = sampleLevel(t2, levels, st);\n"
-	"			}\n"
-	"		}\n"
-	"	}\n"
-	"	if (cycleType == 2) {\n"
-	"		combined = tex0;\n"
-	"	} else {\n"
-	"		if (cycleType == 1) {\n"
-	"			cycle(0, true, false);\n"
-	"			vec4 swapped = tex0;\n"
-	"			tex0 = tex1;\n"
-	"			tex1 = swapped;\n"
-	"		}\n"
-	"		cycle(1, false, cycleType == 1);\n"
-	"	}\n"
-	"	if ((modes & 0x4000000u) != 0u && combined.a < 0.125) discard;\n"
-	"	if ((modes & 0x8000000u) != 0u) combined.a = 1.0;\n"
-	"	if ((modes & 4u) != 0u) {\n"
-	"		if (cycleType == 2 ? combined.a == 0.0 : uKeyFlags.z != 0 ? combined.a * 255.0 < float(pixelNoise(6u) & 255u) : combined.a < uBlend.a) discard;\n"
-	"	}\n"
-	"	gl_FragDepth = (modes & 0x2000000u) != 0u ? uPrimDepth : gl_FragCoord.z;\n"
-	"#if FETCH\n"
-	"	if (cycleType < 2) {\n"
-	"		if (uKeyFlags.y != 3 && !simple) {\n"
-	"			ivec2 ap = ivec2(gl_FragCoord.xy) / uScale;\n"
-	"			int rgbMode = (modes & 0x80000000u) != 0u ? 2 : (modes & 32u) != 0u ? ((modes & 64u) != 0u ? 1 : 0) : 3;\n"
-	"			int i = (ap.y & 3) * 4 + (ap.x & 3), mv = rgbMode == 1 || rgbMode == 3 ? bayer[i] : magic[i];\n"
-	"			int ad = uKeyFlags.y == 2 ? int(pixelNoise(5u) & 7u) : uKeyFlags.y == 1 ? ~mv & 7 : mv;\n"
-	"			combined.a = min(floor(combined.a * 255.0 + 0.5) + float(ad), 255.0) / 255.0;\n"
-	"			shade.a = min(floor(shade.a * 255.0 + 0.5) + float(ad), 255.0) / 255.0;\n"
-	"		}\n"
-	"		mem = image16 ? vec3((ivec3(floor(oColor.rgb * 255.0 + 0.5)) >> 3) << 3) / 255.0 : oColor.rgb;\n"
-	"		if (cycleType == 1) fetchBlend(first, false);\n"
-	"		if ((modes & (0x1000000u | 0x10000000u | 0x20000000u)) != 0u) fetchBlend(last, true);\n"
-	"		else combined.rgb = fetchColorIn(last);\n"
-	"		oColor = vec4(combined.rgb, 1.0);\n"
-	"		if (ditherOn) oColor.rgb = dither(oColor.rgb, ditherMatrix(modes), image16);\n"
-	"		else if (image16) { ivec3 o = ivec3(floor(oColor.rgb * 255.0 + 0.5)); o = (o >> 3) << 3 | o >> 5; oColor.rgb = vec3(o) / 255.0; }\n"
-	"		return;\n"
-	"	}\n"
-	"#endif\n"
-	"	float memoryKeep = 1.0;\n"
-	"	if (cycleType == 1 && ((first >> 4) & 3) == 1 && ((first >> 6) & 3) == 0) {\n"
-	"		memoryKeep = blendAlphaIn(first >> 2);\n"
-	"		combined.rgb = blendColorIn(first);\n"
-	"	} else if (cycleType == 1) {\n"
-	"		blendFormula(first);\n"
-	"	}\n"
-	"	bool dithered = (modes & 0x1000000u) == 0u;\n"
-	"	if (cycleType < 2) {\n"
-	"		float blendA8, fa, fb1, reject, blendA, blendB;\n"
-	"		if ((modes & 0x10000000u) != 0u) {\n"
-	"			blendFormula(last);\n"
-	"			oColor = vec4(combined.rgb, blendAlphaIn(last >> 2));\n"
-	"		} else if ((modes & 0x20000000u) != 0u) {\n"
-	"			blendFactors(last, 1.0, blendA8, fa, fb1, reject, blendA, blendB);\n"
-	"			oColor = vec4(blendColorIn(last >> 4) * blendB, (modes & 0x40000000u) != 0u ? 1.0 : blendA);\n"
-	"		} else if ((modes & 0x1000000u) != 0u) {\n"
-	"			blendFactors(last, memoryKeep, blendA8, fa, fb1, reject, blendA, blendB);\n"
-	"			oColor = vec4(blendColorIn(last) * blendA - (1.0 - reject) * 0.49 / 255.0, mix(blendA8 / 255.0, 1.0, reject));\n"
-	"			int keep = (last >> 6) & 3;\n"
-	"			if (keep == 3) dithered = true;\n"
-	"			if (keep == 0) dithered = reject == 1.0;\n"
-	"		} else {\n"
-	"			oColor = vec4(blendColorIn(last), blendAlphaIn(last >> 2) * memoryKeep);\n"
-	"		}\n"
-	"	} else {\n"
-	"		oColor = combined;\n"
-	"	}\n"
-	"	if (ditherOn && dithered) oColor.rgb = dither(oColor.rgb, ditherMatrix(modes), image16);\n"
-	"	if ((modes & 0x1000000u) == 0u && (modes & (0x20000000u | 0x40000000u)) != 0x20000000u) oColor.a = 1.0;\n"
-	"}\n";
-
-// The program for any key started (its binary from the cache, or made in the background).
-static void startAny(struct Glr* g) {
-	static char source[65536];
-	sourceHead(g, source, sizeof(source));
-	char defines[128];
-	snprintf(defines, sizeof(defines), "#define SIMPLE %d\n#define FLE %d\n#define FETCH %d\n#define BARRIER %d\n", g->simple, g->fle, g->fetch, g->barrier);
-	strcat(source, defines);
-	strcat(source, anyBody);
-	GLuint p = glesCachedProgram(g->gles, vertexSource, source);
-	if (p) {
-		g->any.program = p, g->anyMade = true;
-		programUniforms(g, &g->any);
-		return;
-	}
-	p = programLater(g, source);
-	// Made already, this long one: the GPU makes programs as they're linked or first drawn (V3D), not
-	// in the background, and this one would only add its own making to the game's.
-	GLint done = 0;
-	g->gl.GetProgramiv(p, 0x91B1, &done);
-	if (!p || done) {
-		g->gl.DeleteProgram(p);
-		return;
-	}
-	g->any.program = p, g->any.pending = true, g->any.source = strdup(source), g->anyMade = true;
-}
-
+// Returns a key's program, making it the first time. Its pipeline is requested in the background, and the
+// key is added to the game's keys file for the next run. Returns NULL when there are PROGRAMS already,
+// and the program for any key draws it instead.
 static struct Program* program(struct Glr* g, struct ProgramKey key) {
 	for (int i = 0; i < g->programCount; ++i) {
-		if (g->programs[i].key.combine == key.combine && g->programs[i].key.modes == key.modes && g->programs[i].key.lod == key.lod &&
-		    g->programs[i].key.alphaDither == key.alphaDither && g->programs[i].key.compareNoise == key.compareNoise) {
-			struct Program* pr = &g->programs[i];
-			// Still being made: the program for any key draws meanwhile.
-			if (pr->pending && !programDone(g, pr)) {
-				return &g->any;
-			}
-			return pr->program ? pr : NULL;
+		struct Program* pr = &g->programs[i];
+		if (pr->key.combine == key.combine && pr->key.modes == key.modes && pr->key.lod == key.lod && pr->key.alphaDither == key.alphaDither &&
+		    pr->key.compareNoise == key.compareNoise) {
+			return pr;
 		}
 	}
 	if (g->programCount == PROGRAMS) {
 		return NULL;
 	}
-	struct Gl* gl = &g->gl;
-	static char source[65536];
-	char line[1024];
-	int cycleType = key.modes & MODE_CYCLE;
-	sourceHead(g, source, sizeof(source));
-	// The level of detail picking the tiles: a texel from any of them (rdp.c levelOfDetail, with
-	// detail one further on).
-	int const levels = key.lod & 2 ? lodLevels((int) (key.lod >> 4) & 7, key.lod & 8) : 0;
-	if (levels) {
-		// One sampling for every tile, its settings picked by number; only the texture it reads in turn
-		// (the GPU can't pick a sampler by a number worked out per pixel).
-		strcat(source, "vec4 levelTexel(int k, ivec2 p) {\n");
-		for (int k = 0; k < levels; ++k) {
-			snprintf(line, sizeof(line), k + 1 == levels ? "	return texelFetch(uTex%d, p, 0);\n" : "	if (k == %d) return texelFetch(uTex%d, p, 0);\n", k, k);
-			strcat(source, line);
-		}
-		snprintf(line, sizeof(line),
-		         "}\n"
-		         "vec4 sampleLevel(int k, ivec2 st) {\n"
-		         "	k = clamp(k, 0, %d);\n"
-		         "	ivec4 c = uTile[3 * k + 2], x4, y4;\n"
-		         "	ivec2 f;\n"
-		         "	tileAddress(uTile[3 * k], uTile[3 * k + 1], c, uImage[k], st, x4, y4, f);\n"
-		         "	vec4 c0 = levelTexel(k, ivec2(x4.x, y4.x));\n"
-		         "	if (c.z == 0 || TEX_FILTER == 2) return c0;\n"
-		         "	return tileFilter(c0, levelTexel(k, ivec2(x4.y, y4.y)), levelTexel(k, ivec2(x4.z, y4.z)), levelTexel(k, ivec2(x4.w, y4.w)), f);\n"
-		         "}\n",
-		         levels - 1);
-		strcat(source, line);
-	}
-	strcat(source, readsCombined(key.combine, cycleType) ? "void main() {\n	vec4 combined = uLastCombined;\n" : "void main() {\n	vec4 combined = vec4(0.0);\n");
-	if (g->barrier) {
-		strcat(source, "	oColor = texelFetch(uMemory, ivec2(gl_FragCoord.xy), 0);\n");
-	}
-	strcat(source, key.modes & MODE_SHADED ? "	vec4 shade = vShade;\n" : "	vec4 shade = vec4(0.0);\n");
-	strcat(source, "	float lodFrac = 0.0;\n");
-	if (key.modes & MODE_TEXTURED) {
-		strcat(source, g->fle ? "	vec2 stf = texCoordFloat();\n	ivec2 st = ivec2(clamp(floor(stf + 0.01), -65536.0, 65535.0));\n"
-		               : g->simple ? "	ivec2 st = texCoordSimple();\n" : "	ivec2 st = texCoord();\n");
-		if (levels) {
-			strcat(source, "	vec4 tex0, tex1;\n");
-		} else {
-			if (g->fle) {
-				strcat(source, "	vec4 tex0 = sampleFast(uTex0, uTile[0], uTile[1], uTile[2], uImage[0], stf, st);\n");
-				strcat(source, cycleType == 1 ? "	vec4 tex1 = sampleFast(uTex1, uTile[3], uTile[4], uTile[5], uImage[1], stf, st);\n" : "	vec4 tex1 = tex0;\n");
-			} else {
-				strcat(source, "	vec4 tex0 = sampleTile(uTex0, uTile[0], uTile[1], uTile[2], uImage[0], st);\n");
-				strcat(source, cycleType == 1 ? "	vec4 tex1 = sampleTile(uTex1, uTile[3], uTile[4], uTile[5], uImage[1], st);\n" : "	vec4 tex1 = tex0;\n");
-			}
-		}
-		if (key.lod & 1) {
-			// rdp.c levelOfDetail: the texel step to the next pixel and line, its level, the fraction
-			// between levels and the tiles.
-			int maxLevel = (int) (key.lod >> 4) & 7, minLevel = (int) (key.lod >> 8) & 31;
-			bool sharpen = key.lod & 4, detail = key.lod & 8;
-			snprintf(line, sizeof(line),
-			         "	{ vec2 fst = vec2(st);\n"
-			         "	int l = int(max(max(abs(dFdx(fst.x)), abs(dFdx(fst.y))), max(abs(dFdy(fst.x)), abs(dFdy(fst.y)))));\n"
-			         "	l = l >= 0x4000 ? (l & 0x3FFF) | 0x4000 : l;\n"
-			         "	bool magnify = l < 32;\n"
-			         "	int level = 0;\n"
-			         "	for (int v = (l >> 5) & 0xFF; !magnify && v > 1; v >>= 1) ++level;\n"
-			         "	bool distant = (l & 0x4000) != 0 || %d == 0 || (!magnify && ((l & 0x6000) != 0 || level >= %d));\n"
-			         "	int frac = (l & 0x4000) != 0 ? 0xFF : magnify ? %s : %s;\n"
-			         "	lodFrac = float((frac & 0x100) != 0 ? (frac & 0x1FF) - 0x200 : frac) / 255.0;\n",
-			         maxLevel, maxLevel, !sharpen && !detail ? "(distant ? 0xFF : 0)" : sharpen ? "(max(l, %d) << 3) | 0x100" : "max(l, %d) << 3",
-			         !sharpen && !detail ? "(distant ? 0xFF : ((l << 3) >> level) & 0xFF)" : "((l << 3) >> level) & 0xFF");
-			if (sharpen || detail) {
-				// The minimum level goes where the format has it.
-				char with[1024];
-				snprintf(with, sizeof(with), line, minLevel);
-				snprintf(line, sizeof(line), "%s", with);
-			}
-			strcat(source, line);
-			if (levels) {
-				snprintf(line, sizeof(line),
-				         detail ? "	int at = distant ? %d : level, t1 = at + (magnify ? 0 : 1), t2 = at + (!distant && !magnify ? 2 : 1);\n"
-				                : "	int t1 = distant ? %d : level, t2 = distant || %s ? t1 : t1 + 1;\n",
-				         maxLevel, sharpen ? "false" : "magnify");
-				strcat(source, line);
-				strcat(source, "	tex0 = sampleLevel(t1, st);\n	tex1 = sampleLevel(t2, st);\n");
-			}
-			strcat(source, "	}\n");
-		}
-	} else {
-		strcat(source, "	vec4 tex0 = vec4(0.0), tex1 = vec4(0.0);\n");
-	}
-	if (cycleType == 2) {
-		// Copy: the texel as it is.
-		strcat(source, "	combined = tex0;\n");
-	} else {
-		if (cycleType == 1) {
-			cycleSource(line, sizeof(line), key.combine, 0, g->simple, true, false);
-			strcat(source, line);
-			// The second cycle sees the pipelined texels: texel 1 as texel 0, and texel 0 as texel 1
-			// (rdp.c's shadePixel).
-			strcat(source, "	vec4 swapped = tex0;\n	tex0 = tex1;\n	tex1 = swapped;\n");
-		}
-		cycleSource(line, sizeof(line), key.combine, 1, g->simple, false, cycleType == 1);
-		strcat(source, line);
-	}
-	if (key.modes & MODE_CVG_ALPHA) {
-		// Coverage times alpha: no coverage left, no pixel.
-		strcat(source, "	if (combined.a < 0.125) discard;\n");
-	}
-	if (key.modes & MODE_ALPHA_CVG) {
-		// Alpha as coverage: full inside the primitive.
-		strcat(source, "	combined.a = 1.0;\n");
-	}
-	if (key.modes & MODE_ALPHA_COMPARE) {
-		// Copy mode drops texels with no alpha, the other modes those below the blend alpha or noise
-		// (Mission: Impossible's static).
-		strcat(source, cycleType == 2         ? "	if (combined.a == 0.0) discard;\n"
-		               : key.compareNoise ? "	if (combined.a * 255.0 < float(pixelNoise(6u) & 255u)) discard;\n"
-		                                  : "	if (combined.a < uBlend.a) discard;\n");
-	}
-	int first = (key.modes >> 8) & 0xFF, last = (key.modes >> 16) & 0xFF;
-	if (g->fetch && cycleType < 2) {
-		// rdp.c shadePixel with the image's pixel: the first of two cycles blends, the last with force
-		// blend (not at full alpha with the pixel's alpha and 1 - A), then the dither and 5 bits.
-		if (key.alphaDither != 3 && !g->simple) {
-			// rdp.c ditherAt's alpha: noise, or the color's matrix value (inverted by mode 1), added to
-			// the pixel's and the shade's alpha.
-			int modeRgb = key.modes & MODE_NOISE ? 2 : key.modes & MODE_DITHER ? (key.modes & MODE_BAYER ? 1 : 0) : 3;
-			const char* matrix = modeRgb == 1 || modeRgb == 3 ? "int[16](0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2)" : "int[16](0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0)";
-			snprintf(line, sizeof(line),
-			         "	{ ivec2 ap = ivec2(gl_FragCoord.xy) / uScale;\n"
-			         "	int ad = %s;\n"
-			         "	combined.a = min(floor(combined.a * 255.0 + 0.5) + float(ad), 255.0) / 255.0;\n"
-			         "	shade.a = min(floor(shade.a * 255.0 + 0.5) + float(ad), 255.0) / 255.0; }\n",
-			         key.alphaDither == 2 ? "int(pixelNoise(5u) & 7u)" : key.alphaDither == 1 ? "~%s[(ap.y & 3) * 4 + (ap.x & 3)] & 7" : "%s[(ap.y & 3) * 4 + (ap.x & 3)]");
-			if (key.alphaDither < 2) {
-				char with[1024];
-				snprintf(with, sizeof(with), line, matrix);
-				snprintf(line, sizeof(line), "%s", with);
-			}
-			strcat(source, line);
-		}
-		// A 16-bit image's pixel as the blender reads it: its 5 bits, the low 3 bits clear.
-		strcat(source, key.modes & MODE_IMAGE16 ? "	vec3 mem = vec3((ivec3(floor(oColor.rgb * 255.0 + 0.5)) >> 3) << 3) / 255.0;\n" : "	vec3 mem = oColor.rgb;\n");
-		if (cycleType == 1) {
-			fetchBlend(line, sizeof(line), first, false);
-			strcat(source, line);
-		}
-		if (key.modes & (MODE_BLEND | MODE_BLEND_COLOR | MODE_BLEND_MEMORY_FIRST)) {
-			fetchBlend(line, sizeof(line), last, true);
-			strcat(source, line);
-		} else {
-			snprintf(line, sizeof(line), "	combined.rgb = %s;\n", fetchColorInput(last));
-			strcat(source, line);
-		}
-		strcat(source, "	oColor = vec4(combined.rgb, 1.0);\n");
-		if ((key.modes & MODE_DITHER) && !g->simple) {
-			char matrix[256];
-			if (key.modes & MODE_NOISE) {
-				snprintf(matrix, sizeof(matrix), "uint h = pixelNoise(4u);\n	ivec3 ditherM = ivec3(uvec3(h, h >> 3, h >> 6) & 7u)");
-			} else {
-				snprintf(matrix, sizeof(matrix), "ivec3 ditherM = ivec3(%s[(px.y & 3) * 4 + (px.x & 3)])",
-				         key.modes & MODE_BAYER ? "int[16](0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2)" : "int[16](0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0)");
-			}
-			snprintf(line, sizeof(line), "	{ ivec2 px = ivec2(gl_FragCoord.xy) / uScale;\n	%s;\n	ivec3 o = ivec3(floor(oColor.rgb * 255.0 + 0.5));\n"
-			         "	for (int i = 0; i < 3; ++i) if ((o[i] & 7) > ditherM[i]) o[i] = min((o[i] & 0xF8) + 8, 255);\n%s	oColor.rgb = vec3(o) / 255.0; }\n",
-			         matrix, key.modes & MODE_IMAGE16 ? "	o = (o >> 3) << 3 | o >> 5;\n" : "");
-			strcat(source, line);
-		} else if (key.modes & MODE_IMAGE16) {
-			strcat(source, "	{ ivec3 o = ivec3(floor(oColor.rgb * 255.0 + 0.5));\n	o = (o >> 3) << 3 | o >> 5;\n	oColor.rgb = vec3(o) / 255.0; }\n");
-		}
-		if (key.modes & MODE_PRIM_DEPTH) {
-			strcat(source, "	gl_FragDepth = uPrimDepth;\n");
-		}
-		strcat(source, "}\n");
-		goto compileFragment;
-	}
-	// The first of two cycles always blends (fog, mostly). With memory as its M (and 1 - A as B), the
-	// image's share carries to the last cycle's blend with it: P * a1 * a2 + memory * (1 - a1 * a2).
-	strcat(source, "	float memoryKeep = 1.0;\n");
-	if (cycleType == 1 && ((first >> 4) & 3) == 1 && !((first >> 6) & 3)) {
-		snprintf(line, sizeof(line), "	memoryKeep = %s;\n	combined.rgb = %s;\n", blendAlphaInput(first >> 2), blendColorInput(first));
-		strcat(source, line);
-	} else if (cycleType == 1) {
-		blendFormula(line, sizeof(line), first);
-		strcat(source, line);
-	}
-	if ((key.modes & MODE_DITHER) && !g->simple) {
-		// The matrix's value for all three channels, or three bits of noise for each.
-		char matrix[256];
-		if (key.modes & MODE_NOISE) {
-			snprintf(matrix, sizeof(matrix), "uint h = pixelNoise(4u);\n	ivec3 ditherM = ivec3(uvec3(h, h >> 3, h >> 6) & 7u)");
-		} else {
-			snprintf(matrix, sizeof(matrix), "ivec3 ditherM = ivec3(%s[(px.y & 3) * 4 + (px.x & 3)])",
-			         key.modes & MODE_BAYER ? "int[16](0, 4, 1, 5, 4, 0, 5, 1, 3, 7, 2, 6, 7, 3, 6, 2)" : "int[16](0, 6, 1, 7, 4, 2, 5, 3, 3, 5, 2, 4, 7, 1, 6, 0)");
-		}
-		snprintf(line, sizeof(line), "	ivec2 px = ivec2(gl_FragCoord.xy) / uScale;\n	%s;\n	bool dithered = %s;\n", matrix,
-		         key.modes & MODE_BLEND ? "false" : "true");
-		strcat(source, line);
-	}
-	if (cycleType < 2) {
-		// The last cycle: with force blend and memory as M the GPU blends P with the image, other
-		// inputs here; without, P passes.
-		if (key.modes & MODE_BLEND_COLOR) {
-			blendFormula(line, sizeof(line), last);
-			strcat(source, line);
-			snprintf(line, sizeof(line), "	oColor = vec4(combined.rgb, %s);\n", blendAlphaInput(last >> 2));
-		} else if (key.modes & MODE_BLEND_MEMORY_FIRST) {
-			// Memory as P: M * B here, the GPU adds the image times A (the blend constant when A is).
-			char factors[384];
-			blendFactors(factors, sizeof(factors), last, "1.0");
-			snprintf(line, sizeof(line), "	{ %s oColor = vec4(%s * blendB, %s); }\n", factors, blendColorInput(last >> 4),
-			         key.modes & MODE_BLEND_CONSTANT ? "1.0" : "blendA");
-		} else if (key.modes & MODE_BLEND) {
-			// The GPU blends P with the image: P * A here (a little low, so that rounding takes it
-			// down as the RDP does), B as the destination's factor from A itself (the RDP's extra
-			// 32nd of the image, rounded up, would show on dark colors over light ones).
-			char factors[384];
-			blendFactors(factors, sizeof(factors), last, "memoryKeep");
-			snprintf(line, sizeof(line), "	{ %s oColor = vec4(%s * blendA - (1.0 - reject) * 0.49 / 255.0, mix(blendA8 / 255.0, 1.0, reject));\n", factors,
-			         blendColorInput(last));
-			strcat(source, line);
-			// Where the GPU's blend leaves the image none of its own (B zero, or 1 - A with A whole: no
-			// blend), the color is the shader's to dither.
-			int keep = (last >> 6) & 3;
-			if ((key.modes & MODE_DITHER) && !g->simple && (keep == 3 || keep == 0)) {
-				snprintf(line, sizeof(line), "	dithered = %s;\n", keep == 3 ? "true" : "reject == 1.0");
-				strcat(source, line);
-			}
-			snprintf(line, sizeof(line), "	}\n");
-		} else {
-			snprintf(line, sizeof(line), "	oColor = vec4(%s, %s * memoryKeep);\n", blendColorInput(last), blendAlphaInput(last >> 2));
-		}
-		strcat(source, line);
-	} else {
-		strcat(source, "	oColor = combined;\n");
-	}
-	if ((key.modes & MODE_DITHER) && !g->simple) {
-		// rdp.c's dither: a channel whose low 3 bits are above the matrix's value rounds up; a 16-bit
-		// image keeps 5 bits, as the RDP's would read back.
-		strcat(source, "	if (dithered) { ivec3 o = ivec3(floor(oColor.rgb * 255.0 + 0.5));\n"
-		               "	for (int i = 0; i < 3; ++i) if ((o[i] & 7) > ditherM[i]) o[i] = min((o[i] & 0xF8) + 8, 255);\n");
-		strcat(source, key.modes & MODE_IMAGE16 ? "	o = (o >> 3) << 3 | o >> 5;\n	oColor.rgb = vec3(o) / 255.0; }\n" : "	oColor.rgb = vec3(o) / 255.0; }\n");
-	}
-	if (!(key.modes & MODE_BLEND) && (key.modes & (MODE_BLEND_MEMORY_FIRST | MODE_BLEND_CONSTANT)) != MODE_BLEND_MEMORY_FIRST) {
-		// Alpha in the image marks the pixels drawn (blending adds the pixel's).
-		strcat(source, "	oColor.a = 1.0;\n");
-	}
-	if (key.modes & MODE_PRIM_DEPTH) {
-		strcat(source, "	gl_FragDepth = uPrimDepth;\n");
-	}
-	strcat(source, "}\n");
-compileFragment:;
-	GLuint p = glesCachedProgram(g->gles, vertexSource, source);
-	// While the game runs, a program not made before is made in the background.
-	bool const background = !p && !g->preloading && anyReady(g);
-	if (background) {
-		p = programLater(g, source);
-	} else if (!p) {
-		GLuint fs = compile(g, GL_FRAGMENT_SHADER, source);
-		if (!fs) {
-			return NULL;
-		}
-		p = gl->CreateProgram();
-		glesKeepable(g->gles, p);
-		gl->AttachShader(p, g->vertexShader);
-		gl->AttachShader(p, fs);
-		gl->LinkProgram(p);
-		gl->DeleteShader(fs);
-		GLint ok = 0;
-		gl->GetProgramiv(p, GL_LINK_STATUS, &ok);
-		if (!ok) {
-			char log[1024];
-			gl->GetProgramInfoLog(p, sizeof(log), NULL, log);
-			fprintf(stderr, "GL renderer: program: %s\n", log);
-			gl->DeleteProgram(p);
-			return NULL;
-		}
-		glesKeepProgram(g->gles, p, vertexSource, source);
-	}
+	struct Program* pr = &g->programs[g->programCount++];
+	pr->key = key;
+	pr->specs[0] = (uint32_t) (key.combine >> 32), pr->specs[1] = (uint32_t) key.combine, pr->specs[2] = key.modes, pr->specs[3] = key.lod;
+	pr->specs[4] = (uint32_t) readsCombined(key.combine, (int) (key.modes & MODE_CYCLE)) | (key.alphaDither & 3) << 1 | (key.compareNoise ? 8u : 0u);
+	struct GfxState s;
+	keyState(g, pr, &s);
+	gfxPrepare(g->device, drawProgram(g, key.modes, false), &s, &targetLayout);
 	if (!g->preloading && g->keysPath[0]) {
 		FILE* f = fopen(g->keysPath, "a");
 		if (f) {
@@ -1517,92 +463,7 @@ compileFragment:;
 			fclose(f);
 		}
 	}
-	struct Program* pr = &g->programs[g->programCount++];
-	pr->key = key;
-	pr->program = p;
-	if (background) {
-		pr->pending = true;
-		pr->source = strdup(source);
-		return &g->any;
-	}
-	programUniforms(g, pr);
 	return pr;
-}
-
-// A linked program's uniforms found, its samplers' units set.
-static void programUniforms(struct Glr* g, struct Program* pr) {
-	struct Gl* gl = &g->gl;
-	GLuint const p = pr->program;
-	pr->size = gl->GetUniformLocation(p, "uSize");
-	pr->persp = gl->GetUniformLocation(p, "uPersp");
-	pr->scale = gl->GetUniformLocation(p, "uScale");
-	pr->prim = gl->GetUniformLocation(p, "uPrim");
-	pr->env = gl->GetUniformLocation(p, "uEnv");
-	pr->fog = gl->GetUniformLocation(p, "uFog");
-	pr->blend = gl->GetUniformLocation(p, "uBlend");
-	pr->primLod = gl->GetUniformLocation(p, "uPrimLod");
-	pr->primDepth = gl->GetUniformLocation(p, "uPrimDepth");
-	pr->k = gl->GetUniformLocation(p, "uK");
-	pr->lastCombined = gl->GetUniformLocation(p, "uLastCombined");
-	gl->UseProgram(p);
-	g->applied.program = p;
-	for (int k = 0; k < LEVELS; ++k) {
-		char name[16];
-		snprintf(name, sizeof(name), "uTile[%d]", 3 * k);
-		pr->tile[k] = gl->GetUniformLocation(p, name);
-		snprintf(name, sizeof(name), "uImage[%d]", k);
-		pr->image[k] = gl->GetUniformLocation(p, name);
-		snprintf(name, sizeof(name), "uTex%d", k);
-		pr->texture[k] = gl->GetUniformLocation(p, name);
-		gl->Uniform1i(pr->texture[k], k);
-	}
-	pr->memory = gl->GetUniformLocation(p, "uMemory");
-	gl->Uniform1i(pr->memory, LEVELS + 1);
-	pr->keyAt = gl->GetUniformLocation(p, "uKey");
-	pr->keyFlagsAt = gl->GetUniformLocation(p, "uKeyFlags");
-}
-
-// A program drawn once (a triangle with no area, into a pixel nobody sees): drivers that compile a
-// program for the state it is drawn with (V3D) do so now, not at the game's first draw with it.
-static void warm(struct Glr* g, struct Program* pr) {
-	struct Gl* gl = &g->gl;
-	if (!g->warmFramebuffer) {
-		static const uint8_t black[4] = { 0 };
-		gl->GenTextures(1, &g->warmTexture);
-		gl->ActiveTexture(GL_TEXTURE0);
-		gl->BindTexture(GL_TEXTURE_2D, g->warmTexture);
-		gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		gl->GenFramebuffers(1, &g->warmFramebuffer);
-		gl->BindFramebuffer(GL_FRAMEBUFFER, g->warmFramebuffer);
-		gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->warmTexture, 0);
-	}
-	gl->BindFramebuffer(GL_FRAMEBUFFER, g->warmFramebuffer);
-	gl->Viewport(0, 0, 1, 1);
-	gl->Disable(GL_SCISSOR_TEST);
-	gl->Disable(GL_DEPTH_TEST);
-	gl->Disable(GL_BLEND);
-	for (int k = 0; k <= LEVELS + 1; ++k) {
-		gl->ActiveTexture(GL_TEXTURE0 + (GLenum) k);
-		gl->BindTexture(GL_TEXTURE_2D, g->warmTexture);
-	}
-	gl->UseProgram(pr->program);
-	gl->BindVertexArray(g->vertexArray);
-	gl->BindBuffer(GL_ARRAY_BUFFER, g->vertexBuffer);
-	size_t const bytes = 3 * VERTEX_FLOATS * 4;
-	if (g->vertexOffset + bytes > VERTEX_BUFFER_BYTES) {
-		gl->BufferData(GL_ARRAY_BUFFER, VERTEX_BUFFER_BYTES, NULL, GL_STREAM_DRAW);
-		g->vertexOffset = 0;
-	}
-	void* to = gl->MapBufferRange(GL_ARRAY_BUFFER, (GLintptr) g->vertexOffset, (GLsizeiptr) bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-	if (to) {
-		memset(to, 0, bytes);
-		gl->UnmapBuffer(GL_ARRAY_BUFFER);
-		gl->DrawArrays(GL_TRIANGLES, (GLint) (g->vertexOffset / (VERTEX_FLOATS * 4)), 3);
-		g->vertexOffset += bytes;
-	}
-	memset(&g->applied, 0xFF, sizeof(g->applied));
 }
 
 // ---- Color images
@@ -1646,13 +507,12 @@ static void loadPixels(struct N64* n, struct Glr* g, struct Target* t, int from,
 		}
 	}
 	from = first;
-	struct Gl* gl = &g->gl;
-	uploadTexture(g, t->scale > 1 ? g->native : t->texture);
-	gl->TexSubImage2D(GL_TEXTURE_2D, 0, 0, from, (GLsizei) t->width, to - from, GL_RGBA, GL_UNSIGNED_BYTE, out);
 	if (t->scale > 1) {
+		gfxUploadTexture(g->device, g->native, 0, from, (int) t->width, to - from, out, 0);
 		blitRows(g, t, from, to, true);
+	} else {
+		gfxUploadTexture(g->device, t->texture, 0, from, (int) t->width, to - from, out, 0);
 	}
-	pushRows(g, t, t->scale > 1 ? g->native : t->texture, from, to);
 }
 
 static void flushBatch(struct N64* n, struct Glr* g);
@@ -1716,145 +576,63 @@ static void forgetRows(struct Glr* g, uint32_t addr, uint32_t len, struct Target
 	}
 }
 
-// A target's texture (and multisampled color) at its width and height, contents undefined.
-static void allocate(struct Glr* g, struct Target* t, uint32_t width) {
-	struct Gl* gl = &g->gl;
-	uploadTexture(g, t->texture);
-	gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei) width * t->scale, t->height * t->scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-	if (g->samples && t->msaa) {
-		gl->BindRenderbuffer(GL_RENDERBUFFER, t->msaa);
-		gl->RenderbufferStorageMultisample(GL_RENDERBUFFER, g->samples, GL_RGBA8, (GLsizei) width * t->scale, t->height * t->scale);
-		t->unresolved = false;
+// Makes a target's texture at its width and height, replacing the old one, with undefined contents.
+// Returns false if the GPU can't make it.
+static bool allocate(struct Glr* g, struct Target* t, uint32_t width) {
+	if (g->pass == t) {
+		endPass(g);
 	}
+	gfxDestroyTexture(g->device, t->texture);
+	t->texture = gfxCreateTexture(g->device, &(struct GfxTextureInfo) { (int) width * t->scale, t->height * t->scale, GFX_FORMAT_RGBA8,
+	                                                                     GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED | (g->fetch ? GFX_TEXTURE_FETCHED : 0), 1 });
+	return t->texture != NULL;
 }
 
 // The depth the targets share made at least width by rows (the GPU's pixels), as a tiled GPU loads and
-// stores all of it for each pass: a larger one at the far plane, with what the smaller one held.
+// stores all of it for each pass. A larger one replaces it and gets what the smaller one held. A new one
+// starts at the far plane with its stencil clear.
 static void depthSize(struct N64* n, struct Glr* g, uint32_t width, int rows) {
-	if (width <= g->depthWidth && rows <= g->depthRows) {
+	if (g->depth && width <= g->depthWidth && rows <= g->depthRows) {
 		return;
 	}
-	struct Gl* gl = &g->gl;
 	flushBatch(n, g);
+	endPass(g);
 	uint32_t const w = width > g->depthWidth ? width : g->depthWidth;
 	int const h = rows > g->depthRows ? rows : g->depthRows;
-	GLuint fresh, framebuffer;
-	gl->GenRenderbuffers(1, &fresh);
-	gl->BindRenderbuffer(GL_RENDERBUFFER, fresh);
-	gl->RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei) w, h);
-	gl->GenFramebuffers(1, &framebuffer);
-	gl->BindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-	gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fresh);
-	useScissor(g, false, 0, 0, 0, 0);
-	useDepthMask(g, true);
-	gl->ClearDepthf(1.0f);
-	gl->ClearStencil(0);
-	gl->Clear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-	gl->BindFramebuffer(GL_READ_FRAMEBUFFER, g->depthFramebuffer);
-	gl->BlitFramebuffer(0, 0, (GLint) g->depthWidth, g->depthRows, 0, 0, (GLint) g->depthWidth, g->depthRows, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT,
-	                    GL_NEAREST);
-	gl->DeleteFramebuffers(1, &framebuffer);
-	gl->DeleteRenderbuffers(1, &g->depth);
-	g->depth = fresh, g->depthWidth = w, g->depthRows = h;
-	gl->BindFramebuffer(GL_FRAMEBUFFER, g->depthFramebuffer);
-	gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g->depth);
-	for (int i = 0; i < TARGETS; ++i) {
-		if (g->target[i].texture) {
-			gl->BindFramebuffer(GL_FRAMEBUFFER, g->target[i].framebuffer);
-			gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g->depth);
+	GfxTexture* fresh = gfxCreateTexture(g->device, &(struct GfxTextureInfo) { (int) w, h, GFX_FORMAT_DEPTH_STENCIL, GFX_TEXTURE_TARGET, 1 });
+	if (!fresh) {
+		fprintf(stderr, "GPU renderer: no depth of %ux%d: %s\n", w, h, gfxError(g->device));
+		return;
+	}
+	if (g->depth) {
+		// Skip the copy if a clear is pending, since that clear is for the new one.
+		if (!g->depthClear) {
+			gfxCopyTexture(g->device, fresh, 0, 0, g->depth, 0, 0, (int) g->depthWidth, g->depthRows);
 		}
+		gfxDestroyTexture(g->device, g->depth);
 	}
-	memset(&g->applied, 0xFF, sizeof(g->applied));
+	g->depth = fresh, g->depthWidth = w, g->depthRows = h;
 }
 
-// A target given more rows (a multiple of 16): its texture and multisampled color replaced by taller
-// ones, with what the GPU has in the rows it had.
+// Gives a target more rows (a multiple of 16) by replacing its texture with a taller one that keeps what
+// the GPU has in the rows it had.
 static void grow(struct N64* n, struct Glr* g, struct Target* t, int height) {
-	struct Gl* gl = &g->gl;
 	flushBatch(n, g);
-	resolve(g, t);
-	GLuint const old = t->texture;
+	if (g->pass == t) {
+		endPass(g);
+	}
+	GfxTexture* const old = t->texture;
 	int const w = (int) t->width * t->scale, h = t->height * t->scale;
-	gl->GenTextures(1, &t->texture);
+	t->texture = NULL;
 	t->height = height;
-	allocate(g, t, t->width);
-	gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-	if (!g->growFramebuffer) {
-		gl->GenFramebuffers(1, &g->growFramebuffer);
+	if (allocate(g, t, t->width)) {
+		gfxCopyTexture(g->device, t->texture, 0, 0, old, 0, 0, w, h);
+		gfxDestroyTexture(g->device, old);
+	} else {
+		t->texture = old, t->height = h / t->scale;
+		return;
 	}
-	useScissor(g, false, 0, 0, 0, 0);
-	gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER, g->growFramebuffer);
-	gl->FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->texture, 0);
-	gl->BindFramebuffer(GL_READ_FRAMEBUFFER, t->framebuffer);
-	gl->BlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-	gl->BindFramebuffer(GL_FRAMEBUFFER, t->framebuffer);
-	gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->texture, 0);
-	gl->DeleteTextures(1, &old);
-	memset(&g->applied, 0xFF, sizeof(g->applied));
-	pushRows(g, t, t->texture, 0, h / t->scale);
 	depthSize(n, g, t->width * (uint32_t) t->scale, height * t->scale);
-}
-
-// A program drawing fragment over the whole framebuffer (as a strip of 4 vertices); 0 if it can't.
-static GLuint fullProgram(struct Glr* g, const char* fragment) {
-	static const char vertex[] =
-		"#version 300 es\n"
-		"void main() {\n"
-		"	vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
-		"	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
-		"}\n";
-	struct Gl* gl = &g->gl;
-	GLuint vs = compile(g, GL_VERTEX_SHADER, vertex), fs = compile(g, GL_FRAGMENT_SHADER, fragment);
-	GLint ok = 0;
-	GLuint program = 0;
-	if (vs && fs) {
-		program = gl->CreateProgram();
-		gl->AttachShader(program, vs);
-		gl->AttachShader(program, fs);
-		gl->LinkProgram(program);
-		gl->GetProgramiv(program, GL_LINK_STATUS, &ok);
-	}
-	if (vs) {
-		gl->DeleteShader(vs);
-	}
-	if (fs) {
-		gl->DeleteShader(fs);
-	}
-	if (!ok && program) {
-		gl->DeleteProgram(program);
-	}
-	return ok ? program : 0;
-}
-
-static bool relayoutProgram(struct Glr* g) {
-	// A pixel of the image at the new width (uParams.y, scale uParams.w) is the one at the same
-	// address at the old (uParams.x, scale uParams.z), as writePixels takes it back to RDRAM and
-	// loadPixels brings it in again: 5 bits a component, its alpha (drawn or loaded) kept.
-	static const char fragment[] =
-		"#version 300 es\n"
-		"precision highp float;\n"
-		"precision highp int;\n"
-		"uniform highp sampler2D uSource;\n"
-		"uniform ivec4 uParams;\n"
-		"out vec4 color;\n"
-		"void main() {\n"
-		"	ivec2 p = ivec2(gl_FragCoord.xy) / uParams.w;\n"
-		"	int i = p.y * uParams.y + p.x;\n"
-		"	vec4 c = texelFetch(uSource, ivec2(i % uParams.x, i / uParams.x) * uParams.z + uParams.z / 2, 0);\n"
-		"	vec3 v = floor(floor(c.rgb * 255.0 + 0.5) / 8.0);\n"
-		"	color = vec4((v * 8.0 + floor(v / 4.0)) / 255.0, c.a);\n"
-		"}\n";
-	struct Gl* gl = &g->gl;
-	g->relayoutTried = true;
-	GLuint const program = fullProgram(g, fragment);
-	if (!program) {
-		return false;
-	}
-	g->relayoutProgram = program;
-	g->relayoutSource = gl->GetUniformLocation(program, "uSource");
-	g->relayoutParams = gl->GetUniformLocation(program, "uParams");
-	return true;
 }
 
 // A 16-bit color image the GPU drew in (o) used again at another width (t, drawing nothing yet)
@@ -1862,33 +640,18 @@ static bool relayoutProgram(struct Glr* g) {
 // GPU, as giving o back and loading t would, t then drawing what o drew. False where it can't.
 static bool relayout(struct N64* n, struct Glr* g, struct Target* o, struct Target* t) {
 	uint32_t const bytes = (uint32_t) o->loadedRows * o->width;
-	if (o->addr != t->addr || o->size != 2 || t->size != 2 || o->width == t->width || g->samples || t->dirtyTo > t->dirtyFrom || o->loadedRows < o->dirtyTo ||
+	if (o->addr != t->addr || o->size != 2 || t->size != 2 || o->width == t->width || t->dirtyTo > t->dirtyFrom || o->loadedRows < o->dirtyTo ||
 	    o->packTo > o->packFrom || o->readSince ||
 	    bytes % t->width || ((uint32_t) o->dirtyFrom * o->width) % t->width || ((uint32_t) o->dirtyTo * o->width) % t->width ||
-	    bytes / t->width > TARGET_ROWS || (!g->relayoutProgram && (g->relayoutTried || !relayoutProgram(g)))) {
+	    bytes / t->width > TARGET_ROWS) {
 		return false;
 	}
 	int const rows = (int) (bytes / t->width);
 	if (rows > t->height) {
 		grow(n, g, t, (rows + 15) & ~15);
 	}
-	resolve(g, o);
-	struct Gl* gl = &g->gl;
-	useFramebuffer(g, t->framebuffer);
-	gl->Viewport(0, 0, (GLsizei) t->width * t->scale, rows * t->scale);
-	useScissor(g, false, 0, 0, 0, 0);
-	gl->Disable(GL_DEPTH_TEST);
-	gl->Disable(GL_BLEND);
-	gl->Disable(GL_POLYGON_OFFSET_FILL);
-	gl->ColorMask(1, 1, 1, 1);
-	gl->UseProgram(g->relayoutProgram);
-	gl->ActiveTexture(GL_TEXTURE0);
-	gl->BindTexture(GL_TEXTURE_2D, o->texture);
-	gl->Uniform1i(g->relayoutSource, 0);
 	int const params[4] = { (int) o->width, (int) t->width, o->scale, t->scale };
-	gl->Uniform4iv(g->relayoutParams, 1, params);
-	gl->DrawArrays(5, 0, 4);
-	memset(&g->applied, 0xFF, sizeof(g->applied));
+	blitInto(g, t->texture, (int) t->width, 0, rows, t->scale, 0, o->texture, params);
 	t->loadedRows = rows > t->loadedRows ? rows : t->loadedRows;
 	t->dirtyFrom = (int) ((uint32_t) o->dirtyFrom * o->width / t->width);
 	t->dirtyTo = (int) ((uint32_t) o->dirtyTo * o->width / t->width);
@@ -1913,7 +676,6 @@ static struct Target* target(struct N64* n, struct Glr* g, uint32_t addr, uint32
 			break;
 		}
 	}
-	struct Gl* gl = &g->gl;
 	rows = rows < 1 ? 1 : rows > TARGET_ROWS ? TARGET_ROWS : rows;
 	int const height = (rows + 15) & ~15;
 	if (!t) {
@@ -1931,46 +693,15 @@ static struct Target* target(struct N64* n, struct Glr* g, uint32_t addr, uint32
 			if (t->dirtyTo > t->dirtyFrom) {
 				writePixels(n, t, t->dirtyFrom, t->dirtyTo);
 			}
-		} else {
-			gl->GenTextures(1, &t->texture);
-			gl->GenFramebuffers(1, &t->framebuffer);
 		}
 		t->height = height;
 		t->scale = scaleFor(g, width);
-		allocate(g, t, width);
+		if (!allocate(g, t, width)) {
+			fprintf(stderr, "GPU renderer: no color image of %ux%d: %s\n", width * (uint32_t) t->scale, height * t->scale, gfxError(g->device));
+			t->dirtyFrom = t->dirtyTo = t->loadedRows = t->marked = 0;
+			return NULL;
+		}
 		depthSize(n, g, width * (uint32_t) t->scale, height * t->scale);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		useFramebuffer(g, t->framebuffer);
-		gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->texture, 0);
-		gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g->depth);
-		if (!g->depthReady) {
-			// The depth the targets share starts at the far plane, not as the driver left it (all of
-			// it, through its own framebuffer: a target's may have fewer rows).
-			useFramebuffer(g, g->depthFramebuffer);
-			useScissor(g, false, 0, 0, 0, 0);
-			useDepthMask(g, true);
-			gl->ClearDepthf(1.0f);
-			gl->ClearStencil(0);
-			gl->Clear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-			if (g->samples) {
-				useFramebuffer(g, g->msaaDepthFramebuffer);
-				gl->Clear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-			}
-			g->depthReady = true;
-		}
-		if (g->samples) {
-			if (!t->msaa) {
-				gl->GenRenderbuffers(1, &t->msaa);
-				gl->GenFramebuffers(1, &t->msaaFramebuffer);
-			}
-			gl->BindRenderbuffer(GL_RENDERBUFFER, t->msaa);
-			gl->RenderbufferStorageMultisample(GL_RENDERBUFFER, g->samples, GL_RGBA8, (GLsizei) width * t->scale, t->height * t->scale);
-			useFramebuffer(g, t->msaaFramebuffer);
-			gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, t->msaa);
-			gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g->msaaDepth);
-			t->unresolved = false;
-		}
 		t->addr = addr, t->width = width, t->size = size;
 		t->cpuReads = false;
 		t->readSince = false;
@@ -2014,23 +745,31 @@ static struct Target* target(struct N64* n, struct Glr* g, uint32_t addr, uint32
 // covered).
 static void writePixels(struct N64* n, struct Target* t, int from, int to) {
 	struct Glr* g = n->glr;
-	struct Gl* gl = &g->gl;
 	uint32_t bytes = t->size == 3 ? 4 : t->size == 1 ? 1 : 2;
 	uint32_t start = t->addr + (uint32_t) from * t->width * bytes;
 	// First, as it may give back another target's rows (through g->image).
 	n64RdramWrite(n, start & (RDRAM_SIZE - 1), (uint32_t) (to - from) * t->width * bytes);
 	forgetRows(g, start, (uint32_t) (to - from) * t->width * bytes, t);
+	GfxTexture* source = t->texture;
 	if (t->scale > 1) {
 		blitRows(g, t, from, to, false);
-	} else {
-		resolve(g, t);
-		useFramebuffer(g, t->framebuffer);
+		source = g->native;
 	}
-	gl->ReadPixels(0, from, (GLsizei) t->width, to - from, GL_RGBA, GL_UNSIGNED_BYTE, g->image);
+	size_t const bytes4 = (size_t) t->width * (size_t) (to - from) * 4;
+	GfxReadback* r = readbackOf(g, bytes4);
+	const void* pixels = NULL;
+	if (r) {
+		gfxReadTexture(g->device, r, source, 0, from, (int) t->width, to - from);
+		pixels = gfxReadbackWait(g->device, r);
+	}
 	n->stats.glRows += (uint64_t) (to - from);
 	// Older pixels on their way back would undo these.
 	t->packFrom = t->packTo = 0;
-	storePixels(n, t, from, to, g->image);
+	if (pixels) {
+		// Copy them out in one pass first, because the mapping may be uncached.
+		memcpy(g->image, pixels, bytes4);
+		storePixels(n, t, from, to, g->image);
+	}
 }
 
 // Rows from to to - 1 of what the GPU drew (image, bottom row first) into RDRAM, as the RDP would store
@@ -2177,7 +916,6 @@ static struct Texture* texture(struct N64* n, struct Glr* g, struct RDP* r, int 
 			}
 		}
 	}
-	struct Gl* gl = &g->gl;
 	// The slot may be in the batch waiting to be drawn.
 	for (int k = 0; k < LEVELS; ++k) {
 		if (g->batchCount && g->state.texture[k] == slot) {
@@ -2207,9 +945,6 @@ static struct Texture* texture(struct N64* n, struct Glr* g, struct RDP* r, int 
 		fold = -line, period = total, cols = 64, rows = 2 * total / 64;
 	}
 	bool same = slot->texture && slot->cols == cols && slot->rows == rows;
-	if (!slot->texture) {
-		gl->GenTextures(1, &slot->texture);
-	}
 	uint32_t* pixels = malloc((size_t) cols * rows * 4);
 	if (!pixels) {
 		return NULL;
@@ -2229,19 +964,19 @@ static struct Texture* texture(struct N64* n, struct Glr* g, struct RDP* r, int 
 		rdpTileImage(r, index, cols, rows, convert, pixels);
 	}
 	++n->stats.glTextures;
-	uploadTexture(g, slot->texture);
-	if (same) {
-		// The same size: the texels replaced in place (no new storage).
-		gl->TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, cols, rows, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-	} else {
-		gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, cols, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		slot->sampling[0] = slot->sampling[1] = GL_CLAMP_TO_EDGE, slot->sampling[2] = GL_NEAREST;
+	if (!same) {
+		// The old texture is freed once the GPU is done with it.
+		gfxDestroyTexture(g->device, slot->texture);
+		slot->texture = gfxCreateTexture(g->device, &(struct GfxTextureInfo) { cols, rows, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED, 1 });
+	}
+	// At the same size the texels are replaced in place, with no new storage.
+	if (slot->texture) {
+		gfxUploadTexture(g->device, slot->texture, 0, 0, cols, rows, pixels, 0);
 	}
 	free(pixels);
+	if (!slot->texture) {
+		return NULL;
+	}
 	slot->hash = key, slot->width = w, slot->height = h, slot->period = fold < 0 ? period : rows < need ? rows : 0, slot->fold = fold, slot->cols = cols, slot->rows = rows, slot->used = ++g->clock;
 	slot->next = *bucket, *bucket = (int) (slot - g->textures) + 1;
 	g->tileTexture[index & 7] = slot, g->tileGen[index & 7] = r->tmemGen, g->tileTlut[index & 7] = tlutMode;
@@ -2259,150 +994,34 @@ static bool gpuSamples(const struct Tile* t, const struct Texture* x) {
 	return !x->period && !x->fold && s && tt;
 }
 
-// FLE: the GPU's wrap on an axis (repeat, mirrored or clamped) and filter for a tile.
-static void sampleAs(struct Glr* g, int unit, struct Texture* x, const int* tile) {
-	GLint const want[3] = {
-		!tile[8] || (tile[6] & 2) ? GL_CLAMP_TO_EDGE : tile[6] & 1 ? GL_MIRRORED_REPEAT : GL_REPEAT,
-		!tile[9] || (tile[7] & 2) ? GL_CLAMP_TO_EDGE : tile[7] & 1 ? GL_MIRRORED_REPEAT : GL_REPEAT,
-		tile[10] ? GL_LINEAR : GL_NEAREST,
-	};
-	if (!memcmp(want, x->sampling, sizeof(want))) {
-		return;
+// How a tile's texture is sampled. Normally the shader does the RDP's addressing (nearest, clamped). For
+// FLE's tiles the GPU's sampler wraps (repeat, mirrored or clamped on each axis) and filters instead.
+static struct GfxSampler samplerFor(const int* tile) {
+	if (!tile[11]) {
+		return (struct GfxSampler) { 0 };
 	}
-	if (g->applied.unit != unit) {
-		g->gl.ActiveTexture(GL_TEXTURE0 + (GLenum) unit);
-		g->applied.unit = unit;
-	}
-	g->gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, want[0]);
-	g->gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, want[1]);
-	g->gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want[2]);
-	g->gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want[2]);
-	memcpy(x->sampling, want, sizeof(want));
+	return (struct GfxSampler) { (uint8_t) (tile[10] ? GFX_LINEAR : GFX_NEAREST),
+		                         (uint8_t) (!tile[8] || (tile[6] & 2) ? GFX_CLAMP : tile[6] & 1 ? GFX_MIRROR : GFX_REPEAT),
+		                         (uint8_t) (!tile[9] || (tile[7] & 2) ? GFX_CLAMP : tile[7] & 1 ? GFX_MIRROR : GFX_REPEAT) };
 }
 
 static void colorOf(const struct Color* c, float* out) {
 	out[0] = c->r / 255.0f, out[1] = c->g / 255.0f, out[2] = c->b / 255.0f, out[3] = c->a / 255.0f;
 }
 
-// The batch just drawn (colors only) again, its pixels marked 1 in alpha where nothing drew them yet:
-// they go back to RDRAM keeping the coverage there.
-static void markSaved(struct Glr* g, const struct DrawState* s, GLint first) {
-	struct Gl* gl = &g->gl;
-	if (!g->markProgram) {
-		static const char fragment[] =
-			"#version 300 es\n"
-			"precision highp float;\n"
-			"out vec4 oColor;\n"
-			"void main() { oColor = vec4(0.0, 0.0, 0.0, 1.0 / 255.0); }\n";
-		GLuint const fs = compile(g, GL_FRAGMENT_SHADER, fragment);
-		GLint ok = 0;
-		if (fs) {
-			g->markProgram = gl->CreateProgram();
-			gl->AttachShader(g->markProgram, g->vertexShader);
-			gl->AttachShader(g->markProgram, fs);
-			gl->LinkProgram(g->markProgram);
-			gl->GetProgramiv(g->markProgram, GL_LINK_STATUS, &ok);
-			gl->DeleteShader(fs);
-		}
-		if (!ok) {
-			g->markProgram = 0;
-			return;
-		}
-		g->markSize = gl->GetUniformLocation(g->markProgram, "uSize");
-		g->markPersp = gl->GetUniformLocation(g->markProgram, "uPersp");
-	}
-	gl->UseProgram(g->markProgram);
-	gl->Uniform2f(g->markSize, (float) s->target->width, (float) TARGET_ROWS);
-	gl->Uniform1i(g->markPersp, s->persp);
-	gl->DepthMask(0);
-	if (s->depthTest) {
-		gl->DepthFunc(GL_LEQUAL);
-	}
-	gl->Enable(GL_BLEND);
-	gl->BlendEquationSeparate(GL_FUNC_ADD, GL_MAX);
-	gl->BlendFuncSeparate(GL_ZERO, GL_ONE, GL_ONE, GL_ONE);
-	gl->ColorMask(0, 0, 0, 1);
-	gl->DrawArrays(GL_TRIANGLES, first, g->batchCount);
-	gl->BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-	// Blending off, as the applied state's "unknown" (-1) also means for it.
-	gl->Disable(GL_BLEND);
-	memset(&g->applied, 0xFF, sizeof(g->applied));
-}
-
-// Whether a line through an edge of one of the two triangles (vertices in pixels) has them on its two
-// sides; triangles touching along it cover none of the same pixels (the pixels of a shared edge go to
-// one of them), nor does a triangle without area.
-static bool separated(const float* a, const float* b) {
-	const float* t[2] = { a, b };
-	for (int k = 0; k < 2; ++k) {
-		const float* p = t[k];
-		float const area = (p[VERTEX_FLOATS] - p[0]) * (p[2 * VERTEX_FLOATS + 1] - p[1]) - (p[VERTEX_FLOATS + 1] - p[1]) * (p[2 * VERTEX_FLOATS] - p[0]);
-		if (area == 0) {
-			return true;
-		}
-	}
-	for (int k = 0; k < 6; ++k) {
-		const float* p = t[k / 3];
-		const float* v0 = p + (k % 3) * VERTEX_FLOATS;
-		const float* v1 = p + (k % 3 + 1) % 3 * VERTEX_FLOATS;
-		float const nx = v0[1] - v1[1], ny = v1[0] - v0[0];
-		float lo[2], hi[2];
-		for (int j = 0; j < 2; ++j) {
-			for (int i = 0; i < 3; ++i) {
-				float const d = t[j][i * VERTEX_FLOATS] * nx + t[j][i * VERTEX_FLOATS + 1] * ny;
-				lo[j] = !i || d < lo[j] ? d : lo[j];
-				hi[j] = !i || d > hi[j] ? d : hi[j];
-			}
-		}
-		if (hi[0] <= lo[1] || hi[1] <= lo[0]) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static void triangleBox(const float* v, float* box) {
-	box[0] = box[2] = v[0], box[1] = box[3] = v[1];
-	for (int k = 1; k < 3; ++k) {
-		const float* p = v + k * VERTEX_FLOATS;
-		box[0] = p[0] < box[0] ? p[0] : box[0], box[1] = p[1] < box[1] ? p[1] : box[1];
-		box[2] = p[0] > box[2] ? p[0] : box[2], box[3] = p[1] > box[3] ? p[1] : box[3];
-	}
-}
-
-// Whether the triangle covers pixels of one drawn since the last barrier.
-static bool overlapsDrawn(const struct Drawn* d, const float* v) {
-	if (d->count == DRAWN) {
-		return true;
-	}
-	float box[4];
-	triangleBox(v, box);
-	for (int k = 0; k < d->count; ++k) {
-		const float* b = d->box[k];
-		if (box[0] < b[2] && b[0] < box[2] && box[1] < b[3] && b[1] < box[3] && !separated(d->triangle[k], v)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static void addDrawn(struct Drawn* d, const float* v) {
-	if (d->count < DRAWN) {
-		memcpy(d->triangle[d->count], v, sizeof(d->triangle[0]));
-		triangleBox(v, d->box[d->count++]);
-	}
-}
-
-// A barrier before a batch drawn at once that reads the image where it covers pixels drawn since the
-// last.
-static void barrierBefore(struct Glr* g) {
-	for (int i = 0; i < g->batchCount; i += 3) {
-		if (overlapsDrawn(&g->drawn, g->batch + i * VERTEX_FLOATS)) {
-			g->gl.TextureBarrierNV();
-			g->drawn.count = 0;
-			return;
-		}
-	}
+// Clears all of the depth's stencil (the decals' marks) in two halves, because Mali's driver also clears
+// the depth when a stencil clear covers the whole buffer.
+static void clearStencil(struct Glr* g) {
+	endPass(g);
+	// The pass covers all of the depth, so it can do the pending depth clear too.
+	struct GfxPass const pass = { .depth = { g->depth, g->depthClear ? GFX_CLEAR : GFX_LOAD, false, { 1.0f, 0 } } };
+	g->depthClear = false;
+	gfxBeginPass(g->device, &pass);
+	static const float zero[4] = { 0 };
+	int const half = g->depthRows / 2;
+	gfxClearRect(g->device, GFX_CLEAR_STENCIL, 0, 0, (int) g->depthWidth, half, zero);
+	gfxClearRect(g->device, GFX_CLEAR_STENCIL, 0, half, (int) g->depthWidth, g->depthRows - half, zero);
+	gfxEndPass(g->device);
 }
 
 static void flushBatch(struct N64* n, struct Glr* g) {
@@ -2410,212 +1029,128 @@ static void flushBatch(struct N64* n, struct Glr* g) {
 		g->batchCount = 0;
 		return;
 	}
-	struct Gl* gl = &g->gl;
+	GfxDevice* d = g->device;
 	struct DrawState* s = &g->state;
+	struct Target* t = s->target;
+	int const k = t->scale;
+	// The decal's marks need a stencil value no earlier batch left.
+	if (s->decal && ++g->stencilRef > 255) {
+		clearStencil(g);
+		g->stencilRef = 1;
+	}
+	// Stream the vertices and the uniforms for this batch alone.
+	size_t const bytes = (size_t) g->batchCount * VERTEX_FLOATS * 4;
+	GfxRef vertices, uniforms;
+	void* to = gfxStream(d, bytes, 16, &vertices);
+	struct DrawUniforms* u = to ? gfxStream(d, sizeof *u, 16, &uniforms) : NULL;
+	if (!u) {
+		g->batchCount = 0;
+		return;
+	}
+	memcpy(to, g->batch, bytes);
+	memset(u, 0, sizeof *u);
+	memcpy(u->prim, s->prim, sizeof u->prim), memcpy(u->env, s->env, sizeof u->env), memcpy(u->fog, s->fog, sizeof u->fog);
+	memcpy(u->blend, s->blend, sizeof u->blend), memcpy(u->lastCombined, s->lastCombined, sizeof u->lastCombined);
+	u->size[0] = (float) t->width, u->size[1] = (float) TARGET_ROWS;
+	memcpy(u->k, s->k, sizeof u->k);
+	u->primLod = s->primLod, u->primDepth = s->primDepth;
+	u->persp = s->persp, u->scale = k;
+	for (int l = 0; l < LEVELS; ++l) {
+		if (s->texture[l]) {
+			memcpy(u->tile[3 * l], s->tile[l], sizeof s->tile[l]);
+			int32_t const image[4] = { s->texture[l]->width, s->texture[l]->height, s->texture[l]->fold, s->texture[l]->period };
+			memcpy(u->image[l], image, sizeof image);
+		}
+	}
+	passInto(g, t);
+	gfxScissor(d, s->scissor[0] * k, s->scissor[1] * k, (s->scissor[2] - s->scissor[0]) * k, (s->scissor[3] - s->scissor[1]) * k);
+	// The RDP passes what is in front (for decals, what is no farther, within the depth slope), and
+	// anything over a cleared depth.
+	struct GfxState st = { 0 };
+	vertexState(&st);
+	int const depth = s->depthLess ? 3 : s->depthTest ? 1 : s->depthWrite ? 2 : 0;
+	st.depthTest = depth != 0;
+	st.depthCompare = depth == 1 ? GFX_LESS_EQUAL : depth == 3 ? GFX_LESS : GFX_ALWAYS;
+	st.depthWrite = depth != 0 && s->depthWrite;
+	st.depthBias = s->decal;
+	int const blend = s->blendOn ? s->blendB : s->memoryFirst ? 3 + s->memoryFirst : -1;
+	if (blend >= 0) {
+		st.blend = true, st.colorOp = st.alphaOp = GFX_ADD;
+		st.colorSrc = st.alphaSrc = st.alphaDst = GFX_ONE;
+		st.colorDst = blend == 4 ? GFX_SRC_ALPHA : blend == 5 ? GFX_CONSTANT_ALPHA : blend == 0 ? GFX_ONE_MINUS_SRC_ALPHA : blend == 3 ? GFX_ZERO : GFX_ONE;
+	}
+	if (blend == 5) {
+		gfxBlendColor(d, (const float[4]) { 0, 0, 0, s->blendConstant });
+	}
+	st.noWrite = s->depthOnly ? 15 : s->coverageSave ? GFX_NO_ALPHA : 0;
+	// Use the key's own program once gfx has made its pipeline for this state, and ask for the pipeline
+	// now if it hasn't been asked for. Until then the program for any key draws.
+	GfxProgram* program = NULL;
 	struct Program* p = s->program;
-	struct Applied* a = &g->applied;
-	GLuint const framebuffer = drawTo(g, s->target);
-	// Another framebuffer or state set elsewhere since the last batch: the image may have been written.
-	if (a->framebuffer != framebuffer) {
-		g->drawn.count = DRAWN;
-	}
-	useFramebuffer(g, framebuffer);
-	if (a->viewport != ((int) s->target->width << 4 | s->target->scale)) {
-		gl->Viewport(0, 0, (GLsizei) s->target->width * s->target->scale, TARGET_ROWS * s->target->scale);
-		a->viewport = (int) s->target->width << 4 | s->target->scale;
-	}
-	g->drawScale = s->target->scale;
-	useScissor(g, true, s->scissor[0], s->scissor[1], s->scissor[2] - s->scissor[0], s->scissor[3] - s->scissor[1]);
-	if (a->program != p->program) {
-		gl->UseProgram(p->program);
-		a->program = p->program;
-	}
-	struct Uniforms* u = &p->set;
-	if (!p->uniformsSet) {
-		memset(u, 0xFF, sizeof(*u));
-		p->uniformsSet = true;
-	}
-	const float size[2] = { (float) s->target->width, (float) TARGET_ROWS };
-	uniform(g, p->size, 2, size, u->size);
-	if (u->persp != s->persp) {
-		gl->Uniform1i(p->persp, s->persp);
-		u->persp = s->persp;
-	}
-	if (u->scale != s->target->scale) {
-		gl->Uniform1i(p->scale, s->target->scale);
-		u->scale = s->target->scale;
-	}
-	uniform(g, p->prim, 4, s->prim, u->prim);
-	uniform(g, p->env, 4, s->env, u->env);
-	uniform(g, p->fog, 4, s->fog, u->fog);
-	uniform(g, p->blend, 4, s->blend, u->blend);
-	uniform(g, p->primLod, 1, &s->primLod, &u->primLod);
-	uniform(g, p->primDepth, 1, &s->primDepth, &u->primDepth);
-	uniform(g, p->k, 2, s->k, u->k);
-	uniform(g, p->lastCombined, 4, s->lastCombined, u->lastCombined);
-	if (p == &g->any && memcmp(u->key, s->anyKey, sizeof(u->key))) {
-		gl->Uniform4iv(p->keyAt, 1, s->anyKey);
-		memcpy(u->key, s->anyKey, sizeof(u->key));
-	}
-	if (p == &g->any && memcmp(u->keyFlags, s->anyFlags, sizeof(u->keyFlags))) {
-		gl->Uniform4iv(p->keyFlagsAt, 1, s->anyFlags);
-		memcpy(u->keyFlags, s->anyFlags, sizeof(u->keyFlags));
-	}
-	for (int k = 0; k < LEVELS; ++k) {
-		if (s->texture[k]) {
-			useTexture(g, k, s->texture[k]->texture);
-			if (s->tile[k][11]) {
-				sampleAs(g, k, s->texture[k], s->tile[k]);
-			}
-			if (memcmp(u->tile[k], s->tile[k], sizeof(u->tile[k]))) {
-				gl->Uniform4iv(p->tile[k], 3, s->tile[k]);
-				memcpy(u->tile[k], s->tile[k], sizeof(u->tile[k]));
-			}
-			int image[4] = { s->texture[k]->width, s->texture[k]->height, s->texture[k]->fold, s->texture[k]->period };
-			if (memcmp(u->image[k], image, sizeof(image))) {
-				gl->Uniform4iv(p->image[k], 1, image);
-				memcpy(u->image[k], image, sizeof(image));
-			}
+	if (p) {
+		memcpy(st.specs, p->specs, sizeof p->specs);
+		st.specs[5] = g->variant;
+		st.noFetch = !readsMemory(p->key.modes);
+		program = drawProgram(g, p->key.modes, false);
+		if (!g->wait && !gfxPrepared(d, program, &st, &targetLayout)) {
+			gfxPrepare(d, program, &st, &targetLayout);
+			program = NULL;
 		}
 	}
-	// The RDP passes what is in front (decals what is no farther, within the depth slope), and
-	// anything on a cleared depth.
-	int depth = s->depthLess ? 3 : s->depthTest ? 1 : s->depthWrite ? 2 : 0;
-	if (a->depth != depth) {
-		depth ? gl->Enable(GL_DEPTH_TEST) : gl->Disable(GL_DEPTH_TEST);
-		if (depth) {
-			gl->DepthFunc(depth == 1 ? GL_LEQUAL : depth == 3 ? GL_LESS : GL_ALWAYS);
-		}
-		a->depth = depth;
+	bool const any = !program;
+	if (any) {
+		memset(st.specs, 0, sizeof st.specs);
+		st.specs[5] = g->variant | 1;
+		st.noFetch = false;
+		program = drawProgram(g, 0, true);
 	}
-	useDepthMask(g, s->depthWrite);
-	if (a->offset != s->decal) {
-		if (s->decal) {
-			gl->Enable(GL_POLYGON_OFFSET_FILL);
-			gl->PolygonOffset((float) -s->target->scale, -1);
-		} else {
-			gl->Disable(GL_POLYGON_OFFSET_FILL);
+	uint32_t const key[8] = { s->anyKey[0], s->anyKey[1], s->anyKey[2], s->anyKey[3], s->anyFlags[0], s->anyFlags[1], s->anyFlags[2], s->anyFlags[3] };
+	gfxUse(d, program, &st);
+	gfxBindBuffer(d, BIND_UNIFORMS, uniforms, sizeof *u);
+	for (int l = 0; l < LEVELS; ++l) {
+		if (s->texture[l]) {
+			gfxBindTexture(d, l, s->texture[l]->texture, samplerFor(s->tile[l]));
 		}
-		a->offset = s->decal;
 	}
-	int blend = s->blendOn ? s->blendB : s->memoryFirst ? 3 + s->memoryFirst : -1;
-	if (a->blend != blend) {
-		if (blend < 0) {
-			gl->Disable(GL_BLEND);
-		} else if (blend >= 4) {
-			gl->Enable(GL_BLEND);
-			gl->BlendFuncSeparate(GL_ONE, blend == 4 ? GL_SRC_ALPHA : GL_CONSTANT_ALPHA, GL_ONE, GL_ONE);
-		} else {
-			gl->Enable(GL_BLEND);
-			gl->BlendFuncSeparate(GL_ONE, blend == 0 ? GL_ONE_MINUS_SRC_ALPHA : blend == 3 ? GL_ZERO : GL_ONE, GL_ONE, GL_ONE);
-		}
-		a->blend = blend;
+	gfxConstants(d, key, sizeof key);
+	gfxBindVertices(d, vertices);
+	if (s->decal) {
+		// The RDP's decal mode passes only what is within the depth slope either way (rdp.c, z mode 3).
+		// First the pixels no more than that in front are marked, then those no more than that behind are
+		// drawn.
+		struct GfxState mark = st;
+		mark.noWrite = 15, mark.depthWrite = false, mark.depthCompare = GFX_GREATER_EQUAL;
+		mark.stencil = true, mark.stencilCompare = GFX_ALWAYS, mark.stencilPass = GFX_REPLACE, mark.stencilRead = mark.stencilWrite = 0xFF;
+		gfxUse(d, program, &mark);
+		gfxConstants(d, key, sizeof key);
+		gfxStencilReference(d, g->stencilRef);
+		gfxDepthBias(d, 1.0f, (float) k);
+		gfxDraw(d, g->batchCount, 0);
+		struct GfxState draw = st;
+		draw.depthCompare = GFX_LESS_EQUAL;
+		draw.stencil = true, draw.stencilCompare = GFX_EQUAL, draw.stencilRead = draw.stencilWrite = 0xFF;
+		gfxUse(d, program, &draw);
+		gfxConstants(d, key, sizeof key);
+		gfxStencilReference(d, g->stencilRef);
+		gfxDepthBias(d, -1.0f, (float) -k);
+		gfxDraw(d, g->batchCount, 0);
+	} else {
+		gfxDraw(d, g->batchCount, 0);
 	}
-	if (blend == 5 && a->blendConstant != s->blendConstant) {
-		gl->BlendColor(0, 0, 0, s->blendConstant);
-		a->blendConstant = s->blendConstant;
+	if (s->coverageSave) {
+		// Draw the batch again, marking its pixels 1 in alpha where nothing drew them yet. They go back
+		// to RDRAM keeping the coverage there.
+		struct GfxState mark = { 0 };
+		vertexState(&mark);
+		mark.depthTest = depth != 0, mark.depthCompare = s->depthTest ? GFX_LESS_EQUAL : st.depthCompare;
+		mark.blend = true, mark.colorSrc = GFX_ZERO, mark.colorDst = GFX_ONE, mark.colorOp = GFX_ADD;
+		mark.alphaSrc = mark.alphaDst = GFX_ONE, mark.alphaOp = GFX_MAX;
+		mark.noWrite = GFX_NO_RED | GFX_NO_GREEN | GFX_NO_BLUE;
+		mark.specs[0] = 3;
+		gfxUse(d, g->mark, &mark);
+		gfxDraw(d, g->batchCount, 0);
 	}
-	gl->BindVertexArray(g->vertexArray);
-	gl->BindBuffer(GL_ARRAY_BUFFER, g->vertexBuffer);
-	// Batches go one after another into one vertex buffer, new storage only when it is full (the
-	// GPU may still be reading the old: a buffer a batch costs the kernel page work).
-	size_t bytes = (size_t) g->batchCount * VERTEX_FLOATS * 4;
-	if (g->vertexOffset + bytes > VERTEX_BUFFER_BYTES) {
-		gl->BufferData(GL_ARRAY_BUFFER, VERTEX_BUFFER_BYTES, NULL, GL_STREAM_DRAW);
-		g->vertexOffset = 0;
-	}
-	void* to = gl->MapBufferRange(GL_ARRAY_BUFFER, (GLintptr) g->vertexOffset, (GLsizeiptr) bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-	if (to) {
-		memcpy(to, g->batch, bytes);
-		gl->UnmapBuffer(GL_ARRAY_BUFFER);
-		GLint first = (GLint) (g->vertexOffset / (VERTEX_FLOATS * 4));
-		if (s->coverageSave) {
-			gl->ColorMask(1, 1, 1, 0);
-		}
-		bool tracked = false;
-		if (g->barrier && s->readsImage && (s->decal || s->depthOnly)) {
-			barrierBefore(g);
-		}
-		if (s->decal) {
-			// The RDP's decal passes only within the depth slope either way (rdp.c, z mode 3): first
-			// the pixels no more than that in front marked, then those no more than that behind drawn.
-			if (++g->stencilRef > 255) {
-				// All of the stencil, through the depth's framebuffer (a target's may have fewer rows), in two
-				// halves: Mali's driver clears the depth too when a stencil clear covers the whole buffer.
-				useFramebuffer(g, g->samples ? g->msaaDepthFramebuffer : g->depthFramebuffer);
-				int const half = g->depthRows / 2;
-				gl->Enable(GL_SCISSOR_TEST);
-				gl->ClearStencil(0);
-				gl->Scissor(0, 0, (GLsizei) g->depthWidth, half);
-				gl->Clear(GL_STENCIL_BUFFER_BIT);
-				gl->Scissor(0, half, (GLsizei) g->depthWidth, g->depthRows - half);
-				gl->Clear(GL_STENCIL_BUFFER_BIT);
-				g->applied.scissorOn = g->applied.scissorScale = -1;
-				useFramebuffer(g, drawTo(g, s->target));
-				useScissor(g, true, s->scissor[0], s->scissor[1], s->scissor[2] - s->scissor[0], s->scissor[3] - s->scissor[1]);
-				g->stencilRef = 1;
-			}
-			gl->Enable(GL_STENCIL_TEST);
-			gl->ColorMask(0, 0, 0, 0);
-			gl->DepthMask(0);
-			gl->DepthFunc(GL_GEQUAL);
-			gl->PolygonOffset((float) s->target->scale, 1);
-			gl->StencilFunc(GL_ALWAYS, g->stencilRef, 0xFF);
-			gl->StencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-			gl->DrawArrays(GL_TRIANGLES, first, g->batchCount);
-			gl->ColorMask(1, 1, 1, 1);
-			gl->DepthMask(s->depthWrite);
-			gl->DepthFunc(GL_LEQUAL);
-			gl->PolygonOffset((float) -s->target->scale, -1);
-			gl->StencilFunc(GL_EQUAL, g->stencilRef, 0xFF);
-			gl->StencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-			gl->DrawArrays(GL_TRIANGLES, first, g->batchCount);
-			gl->Disable(GL_STENCIL_TEST);
-		} else if (g->barrier && !s->depthOnly && s->readsImage) {
-			// What each triangle reads of the image is what those before it drew: a barrier only before
-			// one covering pixels of a triangle drawn since the last, each pixel read only by the
-			// fragment that writes it.
-			useTexture(g, LEVELS + 1, s->target->texture);
-			tracked = true;
-			int from = 0;
-			for (int i = 0; i < g->batchCount; i += 3) {
-				const float* v = g->batch + i * VERTEX_FLOATS;
-				if (overlapsDrawn(&g->drawn, v)) {
-					if (i > from) {
-						gl->DrawArrays(GL_TRIANGLES, first + from, i - from);
-					}
-					gl->TextureBarrierNV();
-					g->drawn.count = 0;
-					from = i;
-				}
-				addDrawn(&g->drawn, v);
-			}
-			gl->DrawArrays(GL_TRIANGLES, first + from, g->batchCount - from);
-		} else {
-			if (s->depthOnly) {
-				gl->ColorMask(0, 0, 0, 0);
-			}
-			gl->DrawArrays(GL_TRIANGLES, first, g->batchCount);
-			if (s->depthOnly) {
-				gl->ColorMask(1, 1, 1, 1);
-			}
-		}
-		if (g->barrier && !s->depthOnly && !tracked) {
-			for (int i = 0; i < g->batchCount; i += 3) {
-				addDrawn(&g->drawn, g->batch + i * VERTEX_FLOATS);
-			}
-		}
-		if (s->coverageSave) {
-			markSaved(g, s, first);
-			// Its alpha only where the batch drew, the framebuffer still bound.
-			a->framebuffer = framebuffer;
-		}
-		if (s->coverageSave) {
-			gl->ColorMask(1, 1, 1, 1);
-		}
-		++n->stats.glBatches;
-		g->vertexOffset += bytes;
-	}
+	++n->stats.glBatches;
 	g->batchCount = 0;
 }
 
@@ -2647,6 +1182,9 @@ static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured
 	}
 	// The image's rows down to the primitive's (a scissor can reach past the image, into the next).
 	s.target = g->depthImage ? g->state.target : target(n, g, r->colorAddr, r->colorWidth, r->colorSize, y1 < rows ? y1 : rows);
+	if (!s.target) {
+		return false;
+	}
 	int cycleType = r->cycleType;
 	uint32_t modes = (uint32_t) cycleType | (r->alphaCompare ? MODE_ALPHA_COMPARE : 0) | (textured ? MODE_TEXTURED : 0) | (shaded ? MODE_SHADED : 0);
 	int lastCycle = cycleType == 1 ? 1 : 0;
@@ -2700,16 +1238,12 @@ static bool drawState(struct N64* n, struct Glr* g, struct RDP* r, bool textured
 	                   : 0;
 	struct ProgramKey key = { cycleType < 2 ? r->combine : 0, modes, lod, g->fetch && cycleType < 2 && !r->cvgAlpha ? (uint32_t) r->ditherAlpha : 3,
 	                          r->alphaCompare && cycleType < 2 && ((r->otherModes >> 1) & 1) };
+	// NULL when the renderer already keeps as many keys as it can. The program for any key draws it then.
 	s.program = program(g, key);
-	if (!s.program) {
-		return false;
-	}
-	if (s.program == &g->any) {
-		int const k[4] = { (int) (uint32_t) (key.combine >> 32), (int) (uint32_t) key.combine, (int) key.modes, (int) key.lod };
-		int const f[4] = { readsCombined(key.combine, cycleType), (int) key.alphaDither, key.compareNoise, 0 };
-		memcpy(s.anyKey, k, sizeof(k));
-		memcpy(s.anyFlags, f, sizeof(f));
-	}
+	uint32_t const k[4] = { (uint32_t) (key.combine >> 32), (uint32_t) key.combine, key.modes, key.lod };
+	uint32_t const f[4] = { readsCombined(key.combine, cycleType), key.alphaDither, key.compareNoise, 0 };
+	memcpy(s.anyKey, k, sizeof(k));
+	memcpy(s.anyFlags, f, sizeof(f));
 	if (textured) {
 		int const levels = lodTiles ? lodLevels(r->maxLevel, (m >> 50) & 1) : cycleType == 1 ? 2 : 1;
 		for (int k = 0; k < levels; ++k) {
@@ -3030,48 +1564,8 @@ static int rawCorners(const struct RDP* r, const uint64_t* w, int op, struct Glr
 	#undef SPLIT
 }
 
-// The program that writes depth from RDRAM (depthUpload): each pixel at scale its depth image pixel's,
-// from origin on.
-static void depthProgram(struct Glr* g) {
-	static const char vertex[] =
-		"#version 300 es\n"
-		"void main() {\n"
-		"	vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
-		"	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
-		"}\n";
-	static const char fragment[] =
-		"#version 300 es\n"
-		"precision highp float;\n"
-		"uniform highp sampler2D uDepth;\n"
-		"uniform ivec4 uParams;\n"
-		"void main() {\n"
-		"	gl_FragDepth = texelFetch(uDepth, ivec2(gl_FragCoord.xy) / uParams.z - uParams.xy, 0).r;\n"
-		"}\n";
-	struct Gl* gl = &g->gl;
-	GLuint vs = compile(g, GL_VERTEX_SHADER, vertex), fs = compile(g, GL_FRAGMENT_SHADER, fragment);
-	GLint ok = 0;
-	if (vs && fs) {
-		g->zProgram = gl->CreateProgram();
-		gl->AttachShader(g->zProgram, vs);
-		gl->AttachShader(g->zProgram, fs);
-		gl->LinkProgram(g->zProgram);
-		gl->GetProgramiv(g->zProgram, GL_LINK_STATUS, &ok);
-	}
-	if (vs) {
-		gl->DeleteShader(vs);
-	}
-	if (fs) {
-		gl->DeleteShader(fs);
-	}
-	if (!ok) {
-		g->zProgram = 0;
-		return;
-	}
-	g->zSource = gl->GetUniformLocation(g->zProgram, "uDepth");
-	g->zParams = gl->GetUniformLocation(g->zProgram, "uParams");
-}
-
-// Pixels x0, y0 to x1, y1 (not included) of the depth image in RDRAM into the GPU's depth.
+// Uploads pixels x0, y0 up to (not including) x1, y1 of the depth image in RDRAM into the GPU's depth.
+// depth.frag gives each pixel at scale the value of its depth image pixel.
 static void depthUpload(struct N64* n, struct Glr* g, int x0, int y0, int x1, int y1) {
 	int const w = x1 - x0, h = y1 - y0;
 	float* depth = malloc((size_t) w * (size_t) h * sizeof(float));
@@ -3086,37 +1580,33 @@ static void depthUpload(struct N64* n, struct Glr* g, int x0, int y0, int x1, in
 			depth[y * w + x] = rdpDepthIn(n, g->zAddr, g->zWidth, x0 + x, y0 + y);
 		}
 	}
-	struct Gl* gl = &g->gl;
-	gl->ActiveTexture(GL_TEXTURE0);
+	GfxDevice* d = g->device;
+	if (!g->zTexture || w > g->zTextureWidth || h > g->zTextureHeight) {
+		gfxDestroyTexture(d, g->zTexture);
+		g->zTextureWidth = w > g->zTextureWidth ? w : g->zTextureWidth;
+		g->zTextureHeight = h > g->zTextureHeight ? h : g->zTextureHeight;
+		g->zTexture = gfxCreateTexture(d, &(struct GfxTextureInfo) { g->zTextureWidth, g->zTextureHeight, GFX_FORMAT_R32F, GFX_TEXTURE_SAMPLED, 1 });
+	}
 	if (!g->zTexture) {
-		gl->GenTextures(1, &g->zTexture);
-		gl->BindTexture(GL_TEXTURE_2D, g->zTexture);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		g->zTextureWidth = g->zTextureHeight = 0;
+		free(depth);
+		return;
 	}
-	gl->BindTexture(GL_TEXTURE_2D, g->zTexture);
-	gl->TexImage2D(GL_TEXTURE_2D, 0, GL_R32F, w, h, 0, GL_RED, GL_FLOAT, depth);
+	gfxUploadTexture(d, g->zTexture, 0, 0, w, h, depth, 0);
 	free(depth);
-	GLuint const framebuffers[2] = { g->depthFramebuffer, g->samples ? g->msaaDepthFramebuffer : 0 };
-	for (int i = 0; i < 2 && framebuffers[i]; ++i) {
-		gl->BindFramebuffer(GL_FRAMEBUFFER, framebuffers[i]);
-		gl->Viewport(0, 0, 1024 * k, TARGET_ROWS * k);
-		gl->Enable(GL_SCISSOR_TEST);
-		gl->Scissor(x0 * k, y0 * k, w * k, h * k);
-		gl->Enable(GL_DEPTH_TEST);
-		gl->DepthFunc(GL_ALWAYS);
-		gl->DepthMask(1);
-		gl->Disable(GL_BLEND);
-		gl->Disable(GL_POLYGON_OFFSET_FILL);
-		gl->ColorMask(0, 0, 0, 0);
-		gl->UseProgram(g->zProgram);
-		gl->Uniform1i(g->zSource, 0);
-		int const params[4] = { x0, y0, k, 0 };
-		gl->Uniform4iv(g->zParams, 1, params);
-		gl->DrawArrays(5, 0, 4);
-	}
-	gl->ColorMask(1, 1, 1, 1);
-	memset(&g->applied, 0xFF, sizeof(g->applied));
+	endPass(g);
+	struct GfxPass const pass = { .depth = { g->depth, g->depthClear ? GFX_CLEAR : GFX_LOAD, false, { 1.0f, 0 } } };
+	g->depthClear = false;
+	gfxBeginPass(d, &pass);
+	struct GfxState s = { 0 };
+	s.depthTest = s.depthWrite = true, s.depthCompare = GFX_ALWAYS;
+	gfxUse(d, g->depthProgram, &s);
+	gfxBindTexture(d, 0, g->zTexture, (struct GfxSampler) { 0 });
+	int const params[4] = { x0, y0, k, 0 };
+	gfxConstants(d, params, sizeof params);
+	gfxScissor(d, x0 * k, y0 * k, w * k, h * k);
+	gfxDraw(d, 3, 0);
+	gfxEndPass(d);
 }
 
 // Bytes lo to hi of RDRAM, in the depth image, are to go into the GPU's depth.
@@ -3134,7 +1624,7 @@ static void depthWritten(struct Glr* g, uint32_t lo, uint32_t hi) {
 // with depth read or written, what was written there since goes in, at this draw's width.
 static void depthFromRdram(struct N64* n, struct Glr* g, struct RDP* r, bool depth) {
 	int const rows = (int) ((r->scissorY1 + 3) >> 2) < TARGET_ROWS ? (int) ((r->scissorY1 + 3) >> 2) : TARGET_ROWS;
-	if (!g->zProgram || !r->zAddr || !r->colorWidth || r->colorWidth > 1024 || rows <= 0) {
+	if (!r->zAddr || !r->colorWidth || r->colorWidth > 1024 || rows <= 0) {
 		return;
 	}
 	uint32_t const bytes = r->colorWidth * (uint32_t) rows * 2;
@@ -3276,7 +1766,7 @@ static bool colorAt(const struct Glr* g, uint32_t addr) {
 
 static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	struct Glr* g = n->glr;
-	glesUse(g->gles);
+	use(g);
 	g->seq = r->seq;
 	uint64_t c = w[0];
 	const struct GlrCorners* q = op >= 0x08 && op <= 0x0F ? queued(g, w) : NULL;
@@ -3338,18 +1828,13 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	if (op == 0x36) {
 		int x1 = (int) ((c >> 44) & 0xFFF), y1 = (int) ((c >> 32) & 0xFFF), x0 = (int) ((c >> 12) & 0xFFF), y0 = (int) (c & 0xFFF);
 		if (r->cycleType == 3 && r->colorAddr == r->zAddr && (isDepth(g, r->zAddr) || !colorAt(g, r->zAddr))) {
-			// The depth image cleared (the GPU's depth, shared by the color images).
+			// The depth image is cleared. That is the GPU's depth, which the color images share, and the
+			// decals' marks go with it.
 			flushBatch(n, g);
-			struct Gl* gl = &g->gl;
-			useFramebuffer(g, g->depthFramebuffer);
-			useScissor(g, false, 0, 0, 0, 0);
-			useDepthMask(g, true);
-			gl->ClearDepthf(1.0f);
-			gl->Clear(GL_DEPTH_BUFFER_BIT);
-			if (g->samples) {
-				useFramebuffer(g, g->msaaDepthFramebuffer);
-				gl->Clear(GL_DEPTH_BUFFER_BIT);
-			}
+			endPass(g);
+			// With no depth yet there's nothing to clear, since a new one starts at the far plane.
+			// Otherwise the clear happens as the next pass over it begins.
+			g->depthClear = g->depth != NULL;
 			// And in RDRAM, for the triangles the RDP draws.
 			rdpDrawSoftware(n, r, w, op);
 			return;
@@ -3373,8 +1858,7 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 				return;
 			}
 			flushBatch(n, g);
-			struct Gl* gl = &g->gl;
-			useFramebuffer(g, drawTo(g, g->state.target));
+			passInto(g, g->state.target);
 			int sx0 = x0 >> 2 > g->state.scissor[0] ? x0 >> 2 : g->state.scissor[0];
 			// The scissor's right edge is in in fill mode.
 			int sx1 = (x1 >> 2) < (int) (r->scissorX1 >> 2) ? (x1 >> 2) + 1 : (int) (r->scissorX1 >> 2) + 1;
@@ -3383,17 +1867,12 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 			if (sx1 <= sx0 || sy1 <= sy0) {
 				return;
 			}
-			g->drawScale = g->state.target->scale;
-			useScissor(g, true, sx0, sy0, sx1 - sx0, sy1 - sy0);
-			uint32_t f = r->fillColor;
-			if (r->colorSize == 3) {
-				gl->ClearColor((f >> 24) / 255.0f, ((f >> 16) & 255) / 255.0f, ((f >> 8) & 255) / 255.0f, 1.0f);
-			} else {
-				uint32_t v = f >> 16;
-				gl->ClearColor(((v >> 11) & 31) / 31.0f, ((v >> 6) & 31) / 31.0f, ((v >> 1) & 31) / 31.0f, 1.0f);
-			}
-			gl->Clear(GL_COLOR_BUFFER_BIT);
-			g->drawn.count = DRAWN;
+			int const k = g->state.target->scale;
+			uint32_t f = r->fillColor, v = f >> 16;
+			float const color[4] = { r->colorSize == 3 ? (f >> 24) / 255.0f : ((v >> 11) & 31) / 31.0f,
+				                     r->colorSize == 3 ? ((f >> 16) & 255) / 255.0f : ((v >> 6) & 31) / 31.0f,
+				                     r->colorSize == 3 ? ((f >> 8) & 255) / 255.0f : ((v >> 1) & 31) / 31.0f, 1.0f };
+			gfxClearRect(g->device, 0, sx0 * k, sy0 * k, (sx1 - sx0) * k, (sy1 - sy0) * k, color);
 			return;
 		}
 		// Rectangles have the primitive's depth whatever the depth source (Robot Poncots' dimmed scene
@@ -3501,7 +1980,7 @@ static void touched(struct N64* n, uint32_t addr, uint32_t len, bool write, bool
 			gave = true;
 			continue;
 		}
-		glesUse(g->gles);
+		use(g);
 		flushBatch(n, g);
 		g->fastValid = false;
 		++n->stats.glSyncs;
@@ -3615,52 +2094,23 @@ bool glrDrew(struct N64* n, uint32_t addr, uint32_t len) {
 }
 
 // The VI's gamma on what a target holds (each channel the square root, as viGamma has it), in a
-// texture as large: its framebuffer, or 0 where it can't.
-static GLuint gammaPicture(struct Glr* g, struct Target* t) {
-	static const char fragment[] =
-		"#version 300 es\n"
-		"precision highp float;\n"
-		"uniform highp sampler2D uSource;\n"
-		"out vec4 color;\n"
-		"void main() {\n"
-		"	vec3 v = floor(texelFetch(uSource, ivec2(gl_FragCoord.xy), 0).rgb * 255.0 + 0.5);\n"
-		"	color = vec4(min(floor(sqrt(v * 256.0) + 0.001), 255.0) / 255.0, 1.0);\n"
-		"}\n";
-	struct Gl* gl = &g->gl;
-	if (!g->gammaProgram) {
-		if (g->gammaTried || !(g->gammaProgram = fullProgram(g, fragment))) {
-			g->gammaTried = true;
-			return 0;
-		}
-		g->gammaSource = gl->GetUniformLocation(g->gammaProgram, "uSource");
-		gl->GenTextures(1, &g->gammaTexture);
-		gl->GenFramebuffers(1, &g->gammaFramebuffer);
-	}
+// texture of the same size (blit.frag's gamma). Returns NULL if that texture can't be made.
+static GfxTexture* gammaPicture(struct Glr* g, struct Target* t) {
 	int const w = (int) t->width * t->scale, h = t->height * t->scale;
 	if (w > g->gammaWidth || h > g->gammaHeight) {
+		endPass(g);
+		gfxDestroyTexture(g->device, g->gammaTexture);
 		g->gammaWidth = w > g->gammaWidth ? w : g->gammaWidth;
 		g->gammaHeight = h > g->gammaHeight ? h : g->gammaHeight;
-		uploadTexture(g, g->gammaTexture);
-		gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g->gammaWidth, g->gammaHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		useFramebuffer(g, g->gammaFramebuffer);
-		gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->gammaTexture, 0);
+		g->gammaTexture = gfxCreateTexture(g->device, &(struct GfxTextureInfo) { g->gammaWidth, g->gammaHeight, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED, 1 });
+		if (!g->gammaTexture) {
+			g->gammaWidth = g->gammaHeight = 0;
+			return NULL;
+		}
 	}
-	useFramebuffer(g, g->gammaFramebuffer);
-	gl->Viewport(0, 0, w, h);
-	useScissor(g, false, 0, 0, 0, 0);
-	gl->Disable(GL_DEPTH_TEST);
-	gl->Disable(GL_BLEND);
-	gl->Disable(GL_POLYGON_OFFSET_FILL);
-	gl->ColorMask(1, 1, 1, 1);
-	gl->UseProgram(g->gammaProgram);
-	gl->ActiveTexture(GL_TEXTURE0);
-	gl->BindTexture(GL_TEXTURE_2D, t->texture);
-	gl->Uniform1i(g->gammaSource, 0);
-	gl->DrawArrays(5, 0, 4);
-	memset(&g->applied, 0xFF, sizeof(g->applied));
-	return g->gammaFramebuffer;
+	static const int none[4] = { 0 };
+	blitInto(g, g->gammaTexture, (int) t->width, 0, t->height, t->scale, 1, t->texture, none);
+	return g->gammaTexture;
 }
 
 // Where in a target the VI's picture starts, from origin's offset there. A picture that starts near a
@@ -3674,64 +2124,83 @@ static void pictureStart(uint32_t offset, uint32_t stride, uint32_t bytes, int w
 	}
 }
 
-// The pixels copied back at the last field into RDRAM (the GPU has had a field to copy them), and what
-// the targets the CPU read since drew copied back without waiting.
+// Runs once a field. With FLE, it writes into RDRAM the pixels copied back at the last field (the GPU has
+// had a field to copy them), and starts copying back, without waiting, what each target drew if the CPU
+// has read it since. Then it sends the field's work to the GPU.
 void glrField(struct N64* n) {
 	struct Glr* g = n->glr;
-	struct Gl* gl = &g->gl;
-	glesUse(g->gles);
-	for (int i = 0; i < TARGETS; ++i) {
+	use(g);
+	for (int i = 0; n->fle && i < TARGETS; ++i) {
 		struct Target* t = &g->target[i];
-		if (!t->texture || !t->pack) {
+		if (!t->texture || !t->pack || t->packTo <= t->packFrom) {
 			continue;
 		}
-		if (t->packTo > t->packFrom) {
-			uint32_t const bytes = t->size == 3 ? 4 : t->size == 1 ? 1 : 2, start = t->addr + (uint32_t) t->packFrom * t->width * bytes;
-			gl->BindBuffer(GL_PIXEL_PACK_BUFFER, t->pack);
-			const uint32_t* image = gl->MapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr) (t->packTo - t->packFrom) * t->width * 4, GL_MAP_READ_BIT);
-			if (image) {
-				g->own = t;
-				n64RdramWrite(n, start & (RDRAM_SIZE - 1), (uint32_t) (t->packTo - t->packFrom) * t->width * bytes);
-				g->own = NULL;
-				forgetRows(g, start, (uint32_t) (t->packTo - t->packFrom) * t->width * bytes, t);
-				// Copied out in one pass first: the mapping may be uncached.
-				memcpy(g->image, image, (size_t) (t->packTo - t->packFrom) * t->width * 4);
-				gl->UnmapBuffer(GL_PIXEL_PACK_BUFFER);
-				storePixels(n, t, t->packFrom, t->packTo, g->image);
-			}
-			gl->BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-			t->packFrom = t->packTo = 0;
+		uint32_t const bytes = t->size == 3 ? 4 : t->size == 1 ? 1 : 2, start = t->addr + (uint32_t) t->packFrom * t->width * bytes;
+		const uint32_t* image = gfxReadbackWait(g->device, t->pack);
+		if (image) {
+			g->own = t;
+			n64RdramWrite(n, start & (RDRAM_SIZE - 1), (uint32_t) (t->packTo - t->packFrom) * t->width * bytes);
+			g->own = NULL;
+			forgetRows(g, start, (uint32_t) (t->packTo - t->packFrom) * t->width * bytes, t);
+			// Copy them out in one pass first, because the mapping may be uncached.
+			memcpy(g->image, image, (size_t) (t->packTo - t->packFrom) * t->width * 4);
+			storePixels(n, t, t->packFrom, t->packTo, g->image);
 		}
+		t->packFrom = t->packTo = 0;
 	}
-	for (int i = 0; i < TARGETS; ++i) {
+	for (int i = 0; n->fle && i < TARGETS; ++i) {
 		struct Target* t = &g->target[i];
 		if (!t->texture || !t->readSince || t->dirtyTo <= t->dirtyFrom) {
 			continue;
 		}
 		t->readSince = false;
 		flushBatch(n, g);
-		if (!t->pack) {
-			gl->GenBuffers(1, &t->pack);
+		size_t const size = (size_t) t->width * (size_t) (t->dirtyTo - t->dirtyFrom) * 4;
+		if (size > t->packSize) {
+			gfxDestroyReadback(g->device, t->pack);
+			t->pack = gfxCreateReadback(g->device, size);
+			t->packSize = t->pack ? size : 0;
 		}
+		if (!t->pack) {
+			continue;
+		}
+		GfxTexture* source = t->texture;
 		if (t->scale > 1) {
 			blitRows(g, t, t->dirtyFrom, t->dirtyTo, false);
-		} else {
-			resolve(g, t);
-			useFramebuffer(g, t->framebuffer);
+			source = g->native;
 		}
-		gl->BindBuffer(GL_PIXEL_PACK_BUFFER, t->pack);
-		gl->BufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr) (t->dirtyTo - t->dirtyFrom) * t->width * 4, NULL, GL_STREAM_READ);
-		gl->ReadPixels(0, t->dirtyFrom, (GLsizei) t->width, t->dirtyTo - t->dirtyFrom, GL_RGBA, GL_UNSIGNED_BYTE, 0);
-		gl->BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+		endPass(g);
+		gfxReadTexture(g->device, t->pack, source, 0, t->dirtyFrom, (int) t->width, t->dirtyTo - t->dirtyFrom);
+		// This is work for the GPU this field, so the turn ends for it below and the copy runs while the
+		// next field does.
+		n->stats.glRows += (uint64_t) (t->dirtyTo - t->dirtyFrom);
 		t->packFrom = t->dirtyFrom, t->packTo = t->dirtyTo;
 	}
+	// Send the field's work to the GPU by ending gfx's turn (FLE's copies then run while the next field
+	// does). Only do it after a field that gave the GPU work. A game that draws a frame every few fields,
+	// like Ocarina of Time, gives the GPU a whole frame's work in one field. A turn for each field would
+	// then wait for that frame's end two fields later (gfx keeps three turns), while a turn for each
+	// frame waits two frames later. While a target's pass is open (a frame drawn across fields), the turn
+	// ends when the pass does. Ending a turn inside a pass ends the pass and begins it again, which costs
+	// a tiler a load and a store of the target and costs every GPU a wait. After six fields the turn ends
+	// anyway. With FLE it ends at once, because its copies are for the next field.
+	uint64_t const work = n->stats.glBatches + n->stats.glTextures + n->stats.glRows + n->stats.glTargetRows + n->stats.glSyncs;
+	if (work != g->turnWork) {
+		g->turnWork = work;
+		g->turnDue = true;
+	}
+	if (!g->turnDue || (g->pass && !n->fle && ++g->turnWaited < 6)) {
+		return;
+	}
+	endTurn(g);
 }
 
-// The framebuffer of the color image the VI shows from origin (width by rows pixels, stride pixels a
-// row, size 2 or 3), when the GPU drew some of those rows since its pixels last went back to RDRAM:
-// x and y of the picture's first pixel in it, and its rows (both fields of an interlaced picture). 0
-// otherwise: RDRAM has the picture.
-unsigned glrPicture(struct N64* n, uint32_t origin, uint32_t stride, int size, int width, bool gamma, int* rows, int* x, int* y) {
+// Returns the texture of the color image the VI shows from origin (width by rows pixels, stride pixels a
+// row, size 2 or 3) if the GPU drew some of those rows since its pixels last went back to RDRAM. The
+// texture has row 0 first and is at the target's scale; with gamma it is a texture of its own. x and y
+// get the picture's first pixel in it, and rows the number of rows (both fields of an interlaced
+// picture). Returns NULL otherwise, since RDRAM has the picture.
+struct GfxTexture* glrPicture(struct N64* n, uint32_t origin, uint32_t stride, int size, int width, bool gamma, int* rows, int* x, int* y) {
 	struct Glr* g = n->glr;
 	uint32_t const bytes = size == 3 ? 4 : 2;
 	for (int pass = 0; pass < 2; ++pass) {
@@ -3749,7 +2218,7 @@ unsigned glrPicture(struct N64* n, uint32_t origin, uint32_t stride, int size, i
 			if (!pass ? row < t->dirtyFrom || row + count > t->dirtyTo : row + count > TARGET_ROWS || row >= t->dirtyTo || row + count <= t->dirtyFrom) {
 				continue;
 			}
-			glesUse(g->gles);
+			use(g);
 			flushBatch(n, g);
 			// A target the GPU drew part of: the rows it didn't draw come from RDRAM (borders a game
 			// clears once, rows given back).
@@ -3767,33 +2236,36 @@ unsigned glrPicture(struct N64* n, uint32_t origin, uint32_t stride, int size, i
 			*x = col;
 			*y = row;
 			*rows = count;
-			resolve(g, t);
+			endPass(g);
 			n->glrScale = t->scale;
-			GLuint const shown = gamma ? gammaPicture(g, t) : 0;
-			return shown ? shown : t->framebuffer;
+			GfxTexture* const shown = gamma ? gammaPicture(g, t) : NULL;
+			return shown ? shown : t->texture;
 		}
 	}
-	return 0;
+	return NULL;
 }
 
-// A picture from a target as drawn (scale times its size, bottom row first), for tests.
-bool glrRead(struct N64* n, unsigned framebuffer, int x, int y, int w, int h, uint32_t* out) {
+// Reads back a picture (from glrPicture) as drawn, at scale times its size with row 0 first. For tests.
+bool glrRead(struct N64* n, struct GfxTexture* picture, int x, int y, int w, int h, uint32_t* out) {
 	struct Glr* g = n->glr;
-	if (!g) {
+	if (!g || !picture || x < 0 || y < 0) {
 		return false;
 	}
-	int k = g->scale;
-	glesUse(g->gles);
+	int const k = n->glrScale > 0 ? n->glrScale : g->scale;
+	use(g);
 	flushBatch(n, g);
-	for (int i = 0; i < TARGETS; ++i) {
-		if (g->target[i].texture && g->target[i].framebuffer == framebuffer) {
-			resolve(g, &g->target[i]);
-			k = g->target[i].scale;
-		}
+	endPass(g);
+	size_t const size = (size_t) (w * k) * (size_t) (h * k) * 4;
+	GfxReadback* r = readbackOf(g, size);
+	if (!r) {
+		return false;
 	}
-	useFramebuffer(g, framebuffer);
-	g->gl.ReadPixels(x * k, y * k, w * k, h * k, GL_RGBA, GL_UNSIGNED_BYTE, out);
-	return true;
+	gfxReadTexture(g->device, r, picture, x * k, y * k, w * k, h * k);
+	const void* pixels = gfxReadbackWait(g->device, r);
+	if (pixels) {
+		memcpy(out, pixels, size);
+	}
+	return pixels != NULL;
 }
 
 bool glrShows(struct N64* n, uint32_t origin) {
@@ -3802,9 +2274,10 @@ bool glrShows(struct N64* n, uint32_t origin) {
 	for (int i = 0; i < TARGETS; ++i) {
 		struct Target* t = &g->target[i];
 		if (t->texture && origin >= t->addr && origin - t->addr < t->width * 4 * 8) {
-			glesUse(g->gles);
+			use(g);
 			flushBatch(n, g);
-			g->gl.Flush();
+			endPass(g);
+			gfxFlush(g->device);
 			return true;
 		}
 	}
@@ -3828,7 +2301,7 @@ void glrSyncRange(struct N64* n, uint32_t addr, uint32_t len) {
 			glrSync(n);
 			return;
 		}
-		glesUse(g->gles);
+		use(g);
 		flushBatch(n, g);
 		// Given back before they're written, so the write isn't taken for this target's drawing.
 		int const last = t->dirtyTo;
@@ -3841,7 +2314,7 @@ void glrSync(struct N64* n) {
 	struct Glr* g = n->glr;
 	g->fastValid = false;
 	++n->stats.glSyncs;
-	glesUse(g->gles);
+	use(g);
 	flushBatch(n, g);
 	for (int i = 0; i < TARGETS; ++i) {
 		struct Target* t = &g->target[i];
@@ -3866,178 +2339,111 @@ static void makePending(struct Glr* g, double ms) {
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	g->preloading = true;
 	while (g->pendingDone < g->pendingCount) {
-		struct Program* pr = program(g, g->pending[g->pendingDone++]);
-		if (pr) {
-			warm(g, pr);
-		}
+		program(g, g->pending[g->pendingDone++]);
 		clock_gettime(CLOCK_MONOTONIC, &t);
 		if (ms >= 0 && (double) (t.tv_sec - t0.tv_sec) * 1e3 + (double) (t.tv_nsec - t0.tv_nsec) / 1e6 >= ms) {
 			break;
 		}
 	}
 	g->preloading = false;
-	memset(&g->applied, 0xFF, sizeof(g->applied));
+}
+
+// Reads a setting from the frontend, or from the environment if the frontend has none.
+static const char* settingOf(struct N64* n, const char* name) {
+	const char* v = n->settings ? n->settings(name) : NULL;
+	return v ? v : getenv(name);
 }
 
 struct Glr* glrCreate(struct N64* n) {
-	char error[256];
+	char error[256] = "no host gives the GPU renderer a device";
 	struct Glr* g = calloc(1, sizeof(*g));
 	if (!g) {
 		return NULL;
 	}
-	g->gles = glesCreateContext(error, sizeof(error));
+	g->host = n->glrHost;
+	g->device = g->host.make ? g->host.make(g->host.user, error, sizeof(error)) : NULL;
 	g->batch = malloc((size_t) BATCH_VERTICES * VERTEX_FLOATS * 4);
 	g->image = malloc(1024 * TARGET_ROWS * 4);
 	g->queue = malloc(sizeof(*g->queue) * QUEUE);
-	if (!g->gles || !g->batch || !g->image || !g->queue || !loadGl(g)) {
-		fprintf(stderr, "GL renderer unavailable (%s), using the RDP\n", g->gles ? "GL functions missing" : error);
+	if (!g->device || !g->batch || !g->image || !g->queue) {
+		fprintf(stderr, "GPU renderer unavailable (%s), using the RDP\n", g->device ? "out of memory" : error);
 		glrDestroy(g);
 		n->rdpGl = false;
 		return NULL;
 	}
-	glesUse(g->gles);
-	struct Gl* gl = &g->gl;
-	g->vertexShader = compile(g, GL_VERTEX_SHADER, vertexSource);
-	gl->GenRenderbuffers(1, &g->depth);
-	gl->BindRenderbuffer(GL_RENDERBUFFER, g->depth);
-	const char* scale = n->settings ? n->settings("N64_GL_SCALE") : getenv("N64_GL_SCALE");
+	GfxDevice* d = g->device;
+	const struct GfxCaps* caps = gfxCaps(d);
+	const char* scale = settingOf(n, "N64_GL_SCALE");
 	g->scale = scale && *scale >= '1' && *scale <= '8' ? *scale - '0' : 1;
 	// No larger than the GPU's images can be.
-	GLint maxTexture = 0, maxRenderbuffer = 0;
-	gl->GetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexture);
-	gl->GetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &maxRenderbuffer);
-	while (g->scale > 1 && (1024 * g->scale > maxTexture || 1024 * g->scale > maxRenderbuffer)) {
+	while (g->scale > 1 && 1024 * g->scale > caps->maxTextureSize) {
 		--g->scale;
 	}
 	n->glrScale = g->scale;
-	const char* scaling = n->settings ? n->settings("N64_GL_SCALING") : getenv("N64_GL_SCALING");
+	const char* scaling = settingOf(n, "N64_GL_SCALING");
 	g->internal = scaling && !strcmp(scaling, "internal");
-	const char* seal = n->settings ? n->settings("N64_GL_SEAL") : getenv("N64_GL_SEAL");
+	const char* seal = settingOf(n, "N64_GL_SEAL");
 	g->seal = seal && *seal == '1' ? 0.5f : 0;
-	gl->RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 16, 16);
-	g->depthWidth = 16, g->depthRows = 16;
-	gl->GenFramebuffers(1, &g->depthFramebuffer);
-	useFramebuffer(g, g->depthFramebuffer);
-	gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g->depth);
+	const char* fetch = settingOf(n, "N64_GL_FETCH");
+	g->fetch = caps->framebufferFetch && !(fetch && *fetch == '0');
+	const char* msaa = settingOf(n, "N64_GL_MSAA");
+	if (msaa && atoi(msaa) > 1) {
+		fprintf(stderr, "GPU renderer: no multisampling yet (N64_GL_MSAA)\n");
+	}
+	const char* effects = settingOf(n, "N64_GL_FB_EFFECTS");
+	g->fastEffects = effects && !strcmp(effects, "fast");
+	const char* shaders = settingOf(n, "N64_GL_SHADERS");
+	g->fle = n->fle;
+	g->simple = g->fle || (shaders && !strcmp(shaders, "fast"));
+	const char* filter = settingOf(n, "N64_GL_FILTER");
+	g->filter = filter && !strcmp(filter, "smooth") ? 1 : filter && !strcmp(filter, "sharp") ? 2 : 0;
+	g->variant = (g->simple ? 2u : 0u) | (g->fle ? 4u : 0u) | (uint32_t) g->filter << 3;
+	const char* background = settingOf(n, "N64_GL_BACKGROUND");
+	g->wait = background && *background == '0';
 	if (g->scale > 1) {
-		gl->GenTextures(1, &g->native);
-		uploadTexture(g, g->native);
-		gl->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1024, TARGET_ROWS, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		gl->GenFramebuffers(1, &g->nativeFramebuffer);
-		useFramebuffer(g, g->nativeFramebuffer);
-		gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->native, 0);
+		g->native = gfxCreateTexture(d, &(struct GfxTextureInfo) { 1024, TARGET_ROWS, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED, 1 });
 	}
-	gl->GenVertexArrays(1, &g->vertexArray);
-	gl->BindVertexArray(g->vertexArray);
-	gl->GenBuffers(1, &g->vertexBuffer);
-	gl->BindBuffer(GL_ARRAY_BUFFER, g->vertexBuffer);
-	gl->BufferData(GL_ARRAY_BUFFER, VERTEX_BUFFER_BYTES, NULL, GL_STREAM_DRAW);
-	gl->VertexAttribPointer(0, 4, GL_FLOAT, 0, VERTEX_FLOATS * 4, (const void*) 0);
-	gl->VertexAttribPointer(1, 4, GL_FLOAT, 0, VERTEX_FLOATS * 4, (const void*) 16);
-	gl->VertexAttribPointer(2, 2, GL_FLOAT, 0, VERTEX_FLOATS * 4, (const void*) 32);
-	gl->VertexAttribIPointer(3, 1, GL_UNSIGNED_INT, VERTEX_FLOATS * 4, (const void*) 40);
-	gl->EnableVertexAttribArray(0);
-	gl->EnableVertexAttribArray(1);
-	gl->EnableVertexAttribArray(2);
-	gl->EnableVertexAttribArray(3);
-	gl->PixelStorei(GL_PACK_ALIGNMENT, 1);
-	gl->PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	gl->Disable(GL_DITHER);
-	memset(&g->applied, 0xFF, sizeof(g->applied));
-	const char* fetch = n->settings ? n->settings("N64_GL_FETCH") : getenv("N64_GL_FETCH");
-	const char* extensions = (const char*) gl->GetString(GL_EXTENSIONS);
-	// The coherent one, not GL_EXT_shader_framebuffer_fetch_non_coherent.
-	const char* found = extensions;
-	while (found && (found = strstr(found, "GL_EXT_shader_framebuffer_fetch")) && found[31] && found[31] != ' ') {
-		found += 31;
+	// The combiner built four ways (with and without DEPTH and FETCH), the passes over a target, the
+	// coverage mark and the depth upload from RDRAM.
+	static const struct GfxCode draws[4] = { GFX_CODE(draw_frag), GFX_CODE(depth_draw_frag), GFX_CODE(fetch_draw_frag), GFX_CODE(fetch_depth_draw_frag) };
+	static const char* const names[4] = { "draw", "draw (depth)", "draw (fetch)", "draw (fetch, depth)" };
+	struct GfxProgramInfo info = { .vertex = GFX_CODE(draw_vert), .constantBytes = 32, .specs = 6 };
+	for (int l = 0; l < LEVELS; ++l) {
+		info.bindings[l] = GFX_BIND_TEXTURE;
 	}
-	g->fetch = found && !(fetch && *fetch == '0');
-	*(void**) &gl->TextureBarrierNV = glesProc(g->gles, "glTextureBarrierNV");
-	// FLE blends without reading the image where reading it takes barriers.
-	if (!g->fetch && !(fetch && *fetch == '0') && extensions && strstr(extensions, "GL_NV_texture_barrier") && gl->TextureBarrierNV &&
-	    (!n->fle || glesOrderedReads(g->gles))) {
-		g->fetch = g->barrier = true;
+	info.bindings[BIND_UNIFORMS] = GFX_BIND_UNIFORM;
+	bool made = true;
+	for (int i = 0; i < 4; ++i) {
+		if ((i & 2) && !g->fetch) {
+			continue;
+		}
+		info.fragment = draws[i];
+		info.bindings[BIND_TARGET] = i & 2 ? GFX_BIND_TARGET : GFX_BIND_NONE;
+		info.name = names[i];
+		made = (g->draw[i] = gfxCreateProgram(d, &info)) && made;
 	}
-	fprintf(stderr, "GL renderer on %s%s\n", glesRenderer(g->gles), g->barrier ? " (blending in the shader, texture barriers)" : g->fetch ? " (blending in the shader)" : "");
-	if (!g->vertexShader) {
+	g->blit = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(blit_vert), .fragment = GFX_CODE(blit_frag),
+	                                                         .bindings = { GFX_BIND_TEXTURE }, .constantBytes = 16, .specs = 1, .name = "blit" });
+	g->mark = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(draw_vert), .fragment = GFX_CODE(blit_frag),
+	                                                         .bindings = { [0] = GFX_BIND_TEXTURE, [BIND_UNIFORMS] = GFX_BIND_UNIFORM },
+	                                                         .constantBytes = 16, .specs = 1, .name = "mark" });
+	g->depthProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(blit_vert), .fragment = GFX_CODE(depth_frag),
+	                                                                 .bindings = { GFX_BIND_TEXTURE }, .constantBytes = 16, .name = "depth" });
+	if (!made || !g->blit || !g->mark || !g->depthProgram || (g->scale > 1 && !g->native)) {
+		fprintf(stderr, "GPU renderer unavailable (%s), using the RDP\n", gfxError(d));
 		glrDestroy(g);
 		n->rdpGl = false;
 		return NULL;
 	}
-	depthProgram(g);
-	// Multisampling, where the shaders blend (framebuffer fetch reads each sample's own color).
-	const char* msaa = n->settings ? n->settings("N64_GL_MSAA") : getenv("N64_GL_MSAA");
-	*(void**) &gl->RenderbufferStorageMultisample = glesProc(g->gles, "glRenderbufferStorageMultisample");
-	if (msaa && atoi(msaa) > 1 && g->fetch && !g->barrier && gl->RenderbufferStorageMultisample) {
-		GLint most = 0;
-		gl->GetIntegerv(0x8D57, &most);
-		g->samples = atoi(msaa) < most ? atoi(msaa) : most;
-		static const char pushVertex[] =
-			"#version 300 es\n"
-			"void main() {\n"
-			"	vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
-			"	gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
-			"}\n";
-		static const char pushFragment[] =
-			"#version 300 es\n"
-			"precision highp float;\n"
-			"uniform highp sampler2D uSource;\n"
-			"uniform int uScale;\n"
-			"out vec4 oColor;\n"
-			"void main() {\n"
-			"	oColor = texelFetch(uSource, ivec2(gl_FragCoord.xy) / uScale, 0);\n"
-			"}\n";
-		GLuint vs = compile(g, GL_VERTEX_SHADER, pushVertex), fs = compile(g, GL_FRAGMENT_SHADER, pushFragment);
-		GLint ok = 0;
-		if (vs && fs) {
-			g->pushProgram = gl->CreateProgram();
-			gl->AttachShader(g->pushProgram, vs);
-			gl->AttachShader(g->pushProgram, fs);
-			gl->LinkProgram(g->pushProgram);
-			gl->GetProgramiv(g->pushProgram, GL_LINK_STATUS, &ok);
-		}
-		if (vs) {
-			gl->DeleteShader(vs);
-		}
-		if (fs) {
-			gl->DeleteShader(fs);
-		}
-		if (ok && g->samples > 1) {
-			g->pushSource = gl->GetUniformLocation(g->pushProgram, "uSource");
-			g->pushScale = gl->GetUniformLocation(g->pushProgram, "uScale");
-			gl->GenRenderbuffers(1, &g->msaaDepth);
-			gl->BindRenderbuffer(GL_RENDERBUFFER, g->msaaDepth);
-			gl->RenderbufferStorageMultisample(GL_RENDERBUFFER, g->samples, GL_DEPTH24_STENCIL8, 1024 * g->scale, TARGET_ROWS * g->scale);
-			gl->GenFramebuffers(1, &g->msaaDepthFramebuffer);
-			useFramebuffer(g, g->msaaDepthFramebuffer);
-			gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g->msaaDepth);
-			fprintf(stderr, "GL renderer: %dx multisampling\n", g->samples);
-		} else {
-			g->samples = 0;
-		}
-	}
-	const char* effects = n->settings ? n->settings("N64_GL_FB_EFFECTS") : getenv("N64_GL_FB_EFFECTS");
-	g->fastEffects = effects && !strcmp(effects, "fast");
-	const char* shaders = n->settings ? n->settings("N64_GL_SHADERS") : getenv("N64_GL_SHADERS");
-	g->fle = n->fle;
-	g->simple = g->fle || (shaders && !strcmp(shaders, "fast"));
-	const char* filter = n->settings ? n->settings("N64_GL_FILTER") : getenv("N64_GL_FILTER");
-	g->filter = filter && !strcmp(filter, "smooth") ? 1 : filter && !strcmp(filter, "sharp") ? 2 : 0;
-	// The program for any key, made in the background where the GPU makes programs so.
-	const char* background = n->settings ? n->settings("N64_GL_BACKGROUND") : NULL;
-	background = background ? background : getenv("N64_GL_BACKGROUND");
-	if (extensions && (strstr(extensions, "GL_KHR_parallel_shader_compile") || strstr(extensions, "GL_ARB_parallel_shader_compile")) &&
-	    !(background && *background == '0')) {
-		*(void**) &gl->MaxShaderCompilerThreadsKHR = glesProc(g->gles, "glMaxShaderCompilerThreadsKHR");
-		if (gl->MaxShaderCompilerThreadsKHR) {
-			gl->MaxShaderCompilerThreadsKHR(0xFFFFFFFFu);
-		}
-		startAny(g);
-	}
+	fprintf(stderr, "GPU renderer on %s%s\n", caps->renderer, g->fetch ? " (blending in the shader)" : "");
+	// Make the pipeline for the program for any key first, in the background.
+	struct GfxState any = { 0 };
+	vertexState(&any);
+	any.depthTest = any.depthWrite = true, any.depthCompare = GFX_LESS_EQUAL;
+	any.specs[5] = g->variant | 1;
+	gfxPrepare(d, drawProgram(g, 0, true), &any, &targetLayout);
 	// The programs the game used before, made now rather than at the draws that first need them.
-	const char* precompile = n->settings ? n->settings("N64_GL_PRECOMPILE") : getenv("N64_GL_PRECOMPILE");
+	const char* precompile = settingOf(n, "N64_GL_PRECOMPILE");
 	bool const preload = !(precompile && *precompile == '0'), stepped = precompile && *precompile == '2';
 	if (glesCacheDirectory()[0] && n->rom && n->romSize >= 0x40) {
 		snprintf(g->keysPath, sizeof(g->keysPath), "%s/%08x%08x.keys", glesCacheDirectory(), be32(n->rom + 0x10), be32(n->rom + 0x14));
@@ -4094,7 +2500,6 @@ void glrStateLoaded(struct Glr* g) {
 	g->zWidth = 0, g->zPending = false;
 	g->queueRead = g->queueWrite;
 	g->fastValid = false;
-	memset(&g->applied, 0xFF, sizeof(g->applied));
 }
 
 // A full save state loaded: what the renderer drew belongs to the machine before it, so its pictures
@@ -4112,26 +2517,19 @@ void glrStateReplaced(struct Glr* g) {
 	}
 }
 
+// Called when the device or its GL context was used outside the renderer since it last drew, such as the
+// frontend drawing in the context between frames or the core handing it a picture. The renderer's pass,
+// which ended there (gfxVkShow and gfxGlForget end it), begins again at its next draw, and gfx's GL
+// backend sets up again what it relies on. A Vulkan device keeps its state in each command buffer.
 void glrForget(struct N64* n) {
-	if (n->glr) {
-		struct Gl* gl = &n->glr->gl;
-		memset(&n->glr->applied, 0xFF, sizeof(n->glr->applied));
-		// What the renderer never sets but relies on, as a frontend may leave it (RetroArch's glcore
-		// driver leaves its upload row length).
-		gl->PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-		gl->PixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-		gl->PixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-		gl->PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-		gl->PixelStorei(GL_PACK_ROW_LENGTH, 0);
-		gl->PixelStorei(GL_PACK_SKIP_ROWS, 0);
-		gl->PixelStorei(GL_PACK_SKIP_PIXELS, 0);
-		gl->PixelStorei(GL_PACK_ALIGNMENT, 1);
-		gl->BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-		gl->BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-		gl->Disable(GL_CULL_FACE);
-		gl->Disable(GL_STENCIL_TEST);
-		gl->Disable(GL_DITHER);
-		gl->ColorMask(1, 1, 1, 1);
+	struct Glr* g = n->glr;
+	if (!g) {
+		return;
+	}
+	use(g);
+	endPass(g);
+	if (gfxCaps(g->device)->gl) {
+		gfxGlForget(g->device);
 	}
 }
 
@@ -4139,11 +2537,32 @@ void glrDestroy(struct Glr* g) {
 	if (!g) {
 		return;
 	}
-	glesDestroy(g->gles);
-	for (int i = 0; i < g->programCount; ++i) {
-		free(g->programs[i].source);
+	GfxDevice* d = g->device;
+	if (d) {
+		use(g);
+		endPass(g);
+		for (int i = 0; i < TARGETS; ++i) {
+			gfxDestroyTexture(d, g->target[i].texture);
+			gfxDestroyReadback(d, g->target[i].pack);
+		}
+		for (int i = 0; i < TEXTURES; ++i) {
+			gfxDestroyTexture(d, g->textures[i].texture);
+		}
+		gfxDestroyTexture(d, g->depth);
+		gfxDestroyTexture(d, g->native);
+		gfxDestroyTexture(d, g->gammaTexture);
+		gfxDestroyTexture(d, g->zTexture);
+		gfxDestroyReadback(d, g->readback);
+		for (int i = 0; i < 4; ++i) {
+			gfxDestroyProgram(d, g->draw[i]);
+		}
+		gfxDestroyProgram(d, g->blit);
+		gfxDestroyProgram(d, g->mark);
+		gfxDestroyProgram(d, g->depthProgram);
+		if (g->host.drop) {
+			g->host.drop(g->host.user, d);
+		}
 	}
-	free(g->any.source);
 	free(g->pending);
 	free(g->batch);
 	free(g->image);

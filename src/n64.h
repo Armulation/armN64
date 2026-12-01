@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gfx-host.h"
+
 #define CPU_HZ 93750000
 // About 50 microseconds for the PIF to take or return a 64-byte block.
 #define SI_DMA_CYCLES 4608
@@ -473,9 +475,11 @@ struct N64 {
 	int pictureBinding;
 	// The picture is RGBA bytes for a texture (in the frontend's context), else 0x00RRGGBB.
 	bool pictureRgba;
-	// N64_RDP_GL: the GL renderer draws the RDP's commands (glr.c), with the HLE's corners where it
-	// makes them.
-	bool rdpGl;
+	// N64_RDP_GL: the GPU renderer (glr.c) draws the RDP's commands, using the HLE's corners where the HLE
+	// makes them. It draws on the device its host gives it, which is the frontend's, set before the
+	// renderer starts (gfx-host.h). With N64_RDP_GL=vk it uses a Vulkan device the host makes itself.
+	bool rdpGl, rdpVulkan;
+	struct GfxHost glrHost;
 	struct Glr* glr;
 	// How many times the RDP's resolution the GL renderer drew the last picture at (N64_GL_SCALE, half
 	// that for a high-resolution image).
@@ -603,7 +607,10 @@ int n64PictureScale(struct N64*);
 // After n64PictureStart, the GL buffer holding the picture in RGBA bytes (with the GPU RDP, in its
 // context); 0 when it is elsewhere.
 unsigned n64PictureBuffer(struct N64*);
-bool n64GlPicture(struct N64*, unsigned* framebuffer, int* x, int* y, int* width, int* height);
+// With the GPU renderer, gets the VI's picture straight from the GPU when the GPU drew it last, with its
+// gamma but no VI filters. Returns the texture holding it (a gfx texture, row 0 first) and where the
+// picture's first pixel is in it.
+bool n64GlPicture(struct N64*, struct GfxTexture** picture, int* x, int* y, int* width, int* height);
 // Frame Skip: whether the VI shows a frame left undrawn (the picture before it stays).
 bool n64PictureSkipped(struct N64*);
 // The GL renderer's Shader Precompile, a few programs a frame (glrPrecompile).

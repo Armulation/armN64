@@ -52,31 +52,27 @@ endforeach()
 target_include_directories(n64 PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/generated)
 find_package(Threads REQUIRED)
 # What the core shares with Armulators, copied into shared/ (tools/check-shared.sh compares): the
-# code generators, the libretro core's helpers, the Pak manager's font and the GL done with Vulkan.
+# code generators, the libretro core's helpers and the Pak manager's font.
 target_include_directories(n64 PRIVATE shared/emit)
 target_link_libraries(n64 m Threads::Threads ${CMAKE_DL_LIBS})
-# The Vulkan renderer runs the GL renderer's GL calls on Vulkan through Armulators' vkgl (in shared/vkgl).
-# Vulkan's headers and glslang, which compiles its shaders, come from Armulators
-# (armulators/cmake/vulkan.cmake). Get the submodule with git submodule update --init, or build a core
-# without the renderer with -DARMN64_VULKAN=OFF.
-option(ARMN64_VULKAN "Build the Vulkan renderer" ON)
-if(ARMN64_VULKAN)
-	if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/armulators/cmake/vulkan.cmake)
-		message(FATAL_ERROR "The Vulkan renderer takes Vulkan's headers and glslang from the armulators "
-			"submodule: git submodule update --init, or -DARMN64_VULKAN=OFF")
-	endif()
-	enable_language(CXX)
-	include(armulators/cmake/vulkan.cmake)
-	armulators_glslang()
-	target_sources(n64 PRIVATE shared/vkgl/vkgl.c)
-	set_source_files_properties(shared/vkgl/vkgl.c PROPERTIES COMPILE_DEFINITIONS VKGL_NAME="armN64")
-	target_include_directories(n64 PUBLIC shared/vkgl)
-	target_compile_definitions(n64 PUBLIC ARMN64_VULKAN)
-	target_link_libraries(n64 armulators-vulkan armulators-glslang)
-	set(ARMN64_LINKER_LANGUAGE CXX)
-else()
-	set(ARMN64_LINKER_LANGUAGE C)
+# The GPU renderer (src/glr.c) draws through Armulators' gfx, on Vulkan or GL. gfx comes from the
+# armulators submodule (armulators/cmake/gfx.cmake; run git submodule update --init). The renderer's
+# shaders are compiled to SPIR-V during the build, and to GLSL for GL. gfx needs C++ for AMD's Vulkan
+# Memory Allocator.
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/armulators/cmake/gfx.cmake)
+	message(FATAL_ERROR "The GPU renderer takes gfx from the armulators submodule: git submodule update --init")
 endif()
+enable_language(CXX)
+include(armulators/cmake/gfx.cmake)
+armulators_gfx()
+armulators_spirv(n64 src/shaders/draw.vert src/shaders/draw.frag src/shaders/blit.vert src/shaders/blit.frag src/shaders/depth.frag)
+# More draw.frag variants: one that writes the primitive's depth (DEPTH), one that reads the image where
+# it draws (FETCH), and one that does both.
+armulators_spirv(n64 src/shaders/draw.frag DEFINES DEPTH PREFIX depth_)
+armulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH PREFIX fetch_)
+armulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH DEPTH PREFIX fetch_depth_)
+target_link_libraries(n64 armulators-gfx)
+set(ARMN64_LINKER_LANGUAGE CXX)
 
 add_executable(n64run tools/n64run.c)
 target_link_libraries(n64run n64)

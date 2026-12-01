@@ -17,8 +17,6 @@ enum { GLES_BUFFERS = 8 };
 struct Gles* glesCreate(const char* source, char* error, size_t errorSize);
 // A context without a program, for code making its own GL calls: glesProc finds them, glesUse
 // makes the context current first.
-// With on, contexts made from now on do their GL with Vulkan (vkgl.c).
-void glesUseVulkan(bool on);
 struct Gles* glesCreateContext(char* error, size_t errorSize);
 void* glesProc(struct Gles*, const char* name);
 void glesUse(struct Gles*);
@@ -31,8 +29,6 @@ void glesResume(void);
 void glesFrontend(void* (*getProc)(const char* name));
 void glesDestroy(struct Gles*);
 const char* glesRenderer(struct Gles*);
-// Whether a texture barrier costs nothing: draws read their own pixels in order anyway.
-bool glesOrderedReads(struct Gles*);
 // Where compiled programs are kept, by their source and the driver (none: "" or NULL).
 void glesCacheDir(const char* dir);
 const char* glesCacheDirectory(void);
