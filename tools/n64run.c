@@ -658,13 +658,23 @@ int main(int argc, char** argv) {
 		}
 		free(out);
 	}
+	// N64RAMDUMP=path: dumps RDRAM as the CPU sees it, with its dirty D-cache lines (kept in lle) on top.
 	if (getenv("N64RAMDUMP")) {
 		rdpWait(n);
-		FILE* f = fopen(getenv("N64RAMDUMP"), "wb");
+		uint8_t* ram = malloc(RDRAM_SIZE);
+		FILE* f = ram ? fopen(getenv("N64RAMDUMP"), "wb") : NULL;
 		if (f) {
-			fwrite(n->rdram, 1, RDRAM_SIZE, f);
+			memcpy(ram, n->rdram, RDRAM_SIZE);
+			for (int i = 0; !n->compat && !n->fast && i < 512; ++i) {
+				uint32_t const at = n->cpu.dcacheTag[i];
+				if (at != DCACHE_NONE && n->cpu.dcacheDirty[i] && at + 16 <= RDRAM_SIZE) {
+					memcpy(ram + at, n->cpu.dcacheData[i], 16);
+				}
+			}
+			fwrite(ram, 1, RDRAM_SIZE, f);
 			fclose(f);
 		}
+		free(ram);
 	}
 	if (argc > 3) {
 		writePicture(n, argv[3]);

@@ -13,6 +13,48 @@ State at commit 9cdb2a8 (2026-10-17). Reference emulator: parallel-n64 with the 
 | Peter Lemon PI DMA alignment (4 ROMs) | 4 | all data checks pass; one interrupt-status check fails |
 | Public-domain test and homebrew collection, rasky, meeq | 188 | all give a picture; 23 of them give none on the reference |
 
+## snapper64 (RDP against hardware pictures)
+
+HailToDodongo's snapper64 v1.0.0 (MIT) compares what the RDP drew, colour and coverage bits, with
+pictures taken on a real N64: 6632 tests in 13 groups. `tools/snapper64.py` runs it; these are its
+results at 82a4c56 (2026-12-01), in the Linux dev image (Mesa llvmpipe for GL, lavapipe for Vulkan),
+the GPU renderer at its native scale.
+
+| Group | Tests | CPU renderer | GPU renderer |
+|---|---|---|---|
+| RAM 9th Bit - CPU->CPU | 4 | 0 | 0 |
+| RAM 9th Bit - RDP->CPU | 32 | 0 | 0 |
+| RDP Color-Combiner 1C | 11 | 11 | 11 |
+| RDP Fill Mode Tri (Random) | 7 | 0 | 0 |
+| RDP Fill Mode Tri (Sweep) | 2048 | 0 | 0 |
+| RDP Rect No-Sync-Env 1C | 20 | 0 | 0 |
+| RDP Rect No-Sync-Env 2C | 40 | 0 | 0 |
+| RDP Rect No-Sync-Fill | 20 | 0 | 0 |
+| RDP Rect-Tri - Slopes | 250 | 250 | 1 |
+| RDP Test-Mode - Span R/W | 32 | 0 | 0 |
+| RDP Test-Mode - Span Tri | 216 | 0 | 0 |
+| RDP Tri Shape+CVG - Rotation | 3888 | 3888 | 0 |
+| RDP Undefined Shade 1C | 64 | 0 | 0 |
+| Total | 6632 | 4149 | 12 |
+
+The CPU renderer is the same at lle, hle and fle. The GPU renderer is the same on GL and Vulkan, with
+framebuffer fetch and without, at lle and hle; at fle it passes none, as its CPU reads see the GPU's
+pixels a field late by design.
+
+Failing on both renderers: the RDRAM's hidden bits as the CPU reads them in the MI's EBus test mode
+(not emulated); fill-mode triangles (the hardware draws them in 64-bit pieces with gaps and repeats);
+an Env colour set without a pipe sync reaching the end of the rectangle before it (the RDP's
+pipeline); the RDP's test mode (span buffer reads and writes); and the shade input of an unshaded
+triangle (noise from its slopes on hardware, black here).
+
+Failing on the GPU renderer only: coverage (it writes every pixel fully covered, draws an
+antialiased triangle's pixels by one sample rather than by any of eight, and has no coverage wrap);
+shade a step off in places (the RDP steps it in fixed point); and edges whose slopes wrap (Rect-Tri's
+second picture). A triangle's pixels are the RDP's without antialiasing (each GPU pixel taken at its
+top-left corner, as the RDP takes its pixels), with shade and depth from that corner: Rect-Tri's
+first pictures and the RDP->CPU triangles match the CPU renderer's colours, and fail only on their
+coverage bits.
+
 ## pdrome CPU timing ROM
 
 The ROM counts loop iterations between two scanlines (a loop of four 1-cycle instructions and one VI register read). Hardware counts are in the ROM.

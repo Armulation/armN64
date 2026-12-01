@@ -189,8 +189,9 @@ struct Glr {
 	// The texture the VI's gamma pass draws a picture into.
 	GfxTexture* gammaTexture;
 	int gammaWidth, gammaHeight;
-	// Seal Edges (N64_GL_SEAL): how far, in the RDP's pixels, opaque triangles reach past their lower
-	// and right edges to cover the cracks between them that the RDP's coverage fills (sealOutline).
+	// Seal Edges (N64_GL_SEAL): how far, in the RDP's pixels, opaque triangles extend past their upper
+	// and left edges. This covers the cracks between triangles that the RDP's coverage fills
+	// (sealOutline).
 	float seal;
 	// The programs. draw holds the combiner (draw.frag) built plain, with DEPTH, with FETCH and with
 	// both. blit does the passes over a target (blit.frag), mark draws the coverage mark (draw.vert with
@@ -1386,9 +1387,10 @@ void glrQueueClear(struct N64* n) {
 	}
 }
 
-// The triangle grown past its edges as the RDP's coverage reaches past them (its samples a quarter
-// line above a pixel's middle to a quarter below; so further down and right than up and left): an
-// edge facing down or right moves out d, one facing up or left stays. Its corners' values carried
+// The triangle grown past its edges the way the RDP's coverage reaches past them. A pixel's samples lie
+// right of and below its top-left corner, which is where triangle() has the GPU test, so an edge facing
+// up or left moves out by d and one facing down or right stays (the old growth down and right gave those
+// pixels from the pixels' middles). Its corners' values are carried
 // on (planar), as up to six points around: a corner sharper than 60 degrees cut off, so that every
 // edge moves out its whole way (a single point there would move a long edge next to it by much
 // less). 0 when it can't.
@@ -1409,7 +1411,7 @@ static int sealOutline(const struct GlrCorners* q, float d, float out[6][10]) {
 	}
 	float o[3];
 	for (int i = 0; i < 3; ++i) {
-		o[i] = d * fminf(fmaxf(0.5f + 0.5f * (nx[i] + ny[i]), 0), 1);
+		o[i] = d * fminf(fmaxf(0.5f - 0.5f * (nx[i] + ny[i]), 0), 1);
 	}
 	int count = 0;
 	for (int i = 0; i < 3; ++i) {
@@ -1476,12 +1478,35 @@ static void triangle(struct N64* n, struct Glr* g, struct RDP* r, const struct G
 	// 1/w scaled as the microcodes send it, the corners' largest a half (hle.c triangle).
 	float maxW = fmaxf(q->v[0][3], fmaxf(q->v[1][3], q->v[2][3]));
 	float k = maxW > 0 ? 0.5f / maxW : 0.5f;
+	// The RDP takes a pixel whose top-left corner is in the triangle, and takes its shade and depth there
+	// (rdp.c's sample 0). The GPU samples the middle of each of its pixels. So the corners move half a
+	// GPU pixel right and down. A GPU pixel is then in when its own top-left corner is (the RDP's pixels
+	// at the native scale), and the shade and depth, carried along, come from that corner. The texture
+	// coordinates stay where they were, because draw.frag already takes them half a pixel up and left. So
+	// each corner's S, T and 1/w (as draw.vert interpolates them) move back along their plane.
+	float const d = 0.5f / (float) g->state.target->scale;
+	float stq[3][3], slope[3] = { 0, 0, 0 };
+	for (int i = 0; i < 3; ++i) {
+		float const w = persp ? q->v[i][3] * k : 1;
+		stq[i][0] = (fixedTexel ? fixedSt : q->v[i][8]) * w, stq[i][1] = (fixedTexel ? fixedSt : q->v[i][9]) * w, stq[i][2] = w;
+	}
+	float const ex1 = q->v[1][0] - q->v[0][0], ey1 = q->v[1][1] - q->v[0][1], ex2 = q->v[2][0] - q->v[0][0], ey2 = q->v[2][1] - q->v[0][1];
+	float const area = ex1 * ey2 - ex2 * ey1;
+	if (tex && fabsf(area) > 1e-6f) {
+		// d times the sum of the plane's slopes along x and y.
+		for (int a = 0; a < 3; ++a) {
+			float const a1 = stq[1][a] - stq[0][a], a2 = stq[2][a] - stq[0][a];
+			slope[a] = d * ((a1 * ey2 - a2 * ey1) + (a2 * ex1 - a1 * ex2)) / area;
+		}
+	}
 	// A fan over the outline.
 	for (int t = 1; t + 1 < count; ++t) {
 		int const corner[3] = { 0, t, t + 1 };
 		for (int i = 0; i < 3; ++i) {
 			const float* c = v[corner[i]];
-			vertex(g, c[0], c[1], c[2], c[3] * k, &c[4], fixedTexel ? fixedSt : c[8], fixedTexel ? fixedSt : c[9]);
+			float const w = persp ? c[3] * k : 1, wMoved = w + slope[2];
+			float const s = (fixedTexel ? fixedSt : c[8]) * w + slope[0], tt = (fixedTexel ? fixedSt : c[9]) * w + slope[1];
+			vertex(g, c[0] + d, c[1] + d, c[2], persp ? wMoved : c[3] * k, &c[4], s / wMoved, tt / wMoved);
 		}
 	}
 }
@@ -1876,12 +1901,16 @@ static void draw(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 			return;
 		}
 		// Rectangles have the primitive's depth whatever the depth source (Robot Poncots' dimmed scene
-		// behind its HUD, Mahjong Master's text kept in front of what is drawn after it).
-		if (!drawState(n, g, r, false, false, r->zAddr ? 2 : 0, 0, false, y0 >> 2, (y1 >> 2) + 1)) {
+		// behind its HUD, Mahjong Master's text kept in front of what is drawn after it). They cover the
+		// RDP's pixels, from the first one their corners reach into up to the last one before the right
+		// and bottom edges, in whole pixels at any scale.
+		int cx0, cy0, px0, py0, px1, py1;
+		rdpRectBounds(r, c, &cx0, &cy0, &px0, &py0, &px1, &py1);
+		if (px1 < px0 || py1 < py0 || !drawState(n, g, r, false, false, r->zAddr ? 2 : 0, 0, false, py0, py1 + 1)) {
 			return;
 		}
 		static const float zero[2] = { 0, 0 };
-		rectangle(g, x0 / 4.0f, y0 / 4.0f, x1 / 4.0f, y1 / 4.0f, (float) r->primZ / 0x3FFFF, zero, zero, false);
+		rectangle(g, (float) px0, (float) py0, (float) (px1 + 1), (float) (py1 + 1), (float) r->primZ / 0x3FFFF, zero, zero, false);
 		return;
 	}
 	// Texture rectangles: the pixels the RDP covers, and the texels at their corners (the shader
