@@ -861,6 +861,10 @@ static void glReady(void* (*getProc)(const char* name)) {
 static void hwReset(void) {
 	glesFrontend(hwProc);
 	glReady(hwProc);
+	// Start compiling the renderer's programs while the game boots, not at its first picture.
+	if (machine && hwReady) {
+		rdpStartRenderers(machine);
+	}
 }
 
 static void hwDestroy(void) {
@@ -894,6 +898,9 @@ static void vulkanReset(void) {
 		return;
 	}
 	hwReady = true;
+	if (machine) {
+		rdpStartRenderers(machine);
+	}
 }
 
 // The device goes: the renderer's pictures back to RDRAM, the renderer gone (made again on the next

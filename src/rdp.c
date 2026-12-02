@@ -4020,10 +4020,9 @@ float rdpDepthIn(struct N64* n, uint32_t zAddr, uint32_t width, int x, int y) {
 	return (float) zDecompress((uint16_t) (n->rdram[a] << 8 | n->rdram[a + 1])) / 0x3FFFF;
 }
 
-// Starts a run of commands. Creates the renderers or the GPU RDP on first use, and works out when the
-// RDP can take the commands.
-static struct RDP* beginCommands(struct N64* n, uint64_t* begin) {
-	struct RDP* r = state(n);
+// Creates the GPU RDP or GPU renderer if it's wanted and doesn't exist yet. Their programs and pipelines
+// start compiling then, and the renderer's program for any combiner key compiles in the background.
+static void makeRenderers(struct N64* n, struct RDP* r) {
 	if (n->rdpGpu && !r->gpu) {
 		r->gpu = gpuCreate(n);
 		n->rdpGpu = r->gpu != NULL;
@@ -4035,6 +4034,17 @@ static struct RDP* beginCommands(struct N64* n, uint64_t* begin) {
 	if (n->rdpGl && !n->glr) {
 		n->glr = glrCreate(n);
 	}
+}
+
+void rdpStartRenderers(struct N64* n) {
+	makeRenderers(n, state(n));
+}
+
+// Starts a run of commands. Creates the renderers or the GPU RDP on first use, and works out when the
+// RDP can take the commands.
+static struct RDP* beginCommands(struct N64* n, uint64_t* begin) {
+	struct RDP* r = state(n);
+	makeRenderers(n, r);
 	if (n->rdpThreads && !r->renderers && !r->gpu && !n->glr) {
 		r->renderers = startRenderers(n, r);
 	}

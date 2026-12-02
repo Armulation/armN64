@@ -741,6 +741,10 @@ void rdpGpuRelease(struct N64*);
 int rdpGpuScale(struct N64*);
 bool rdpGpuHires(struct N64*, uint32_t origin, int stride, bool wide, int rows, int* base, int* x, int* y);
 void rdpWaitDrawn(struct N64*, uint32_t addr, uint32_t len);
+// Creates the GPU RDP or GPU renderer now, if wanted, instead of at the first commands, so their programs
+// and pipelines start compiling while the game boots (in the background where the driver can). Call it
+// with the renderer's host's context current.
+void rdpStartRenderers(struct N64*);
 bool frameSkipped(struct N64*, uint32_t origin);
 // A color image at addr: whether a skipped frame is drawn into it.
 bool frameSkipImage(struct N64*, uint32_t addr);

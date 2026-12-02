@@ -359,6 +359,14 @@ int main(int argc, char** argv) {
 	void* state = NULL;
 	bool again = false;
 	uint64_t firstHash = 0;
+	double longestMs = 0;
+	int longestField = 0;
+	// Make the renderers before the first field, as the core does once the frontend's context is there,
+	// so their programs compile while the game boots. N64RUN_LATE=1 makes them at the first commands, as
+	// before.
+	if (!getenv("N64RUN_LATE")) {
+		rdpStartRenderers(n);
+	}
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (int f = 0; f < fields; ++f) {
 		if (f == stateAt && !again) {
@@ -420,7 +428,16 @@ int main(int argc, char** argv) {
 			cheatsSet(&cheats, 0, true, getenv("N64CHEAT"));
 		}
 		cheatsApply(n, &cheats);
+		// Track the longest field and report it at the end. It shows stalls such as a program compiled
+		// where it's first drawn.
+		struct timespec fieldFrom, fieldTo;
+		clock_gettime(CLOCK_MONOTONIC, &fieldFrom);
 		n64RunField(n);
+		clock_gettime(CLOCK_MONOTONIC, &fieldTo);
+		double const fieldMs = (fieldTo.tv_sec - fieldFrom.tv_sec) * 1e3 + (fieldTo.tv_nsec - fieldFrom.tv_nsec) / 1e6;
+		if (fieldMs > longestMs) {
+			longestMs = fieldMs, longestField = f;
+		}
 		if (rdpDumping) {
 			rdpDumpWords((uint32_t[]) { 4 }, 1);
 		}
@@ -535,8 +552,8 @@ int main(int argc, char** argv) {
 		sampleWrite(getenv("N64SAMPLE"));
 	}
 	double secs = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-	printf("%d fields in %.2f s (%.1fx real time), pc %08x\n", fields, secs, fields / 60.0 / secs,
-	       (uint32_t) n->cpu.pc);
+	printf("%d fields in %.2f s (%.1fx real time), pc %08x; the longest field %.1f ms (%d)\n", fields, secs, fields / 60.0 / secs,
+	       (uint32_t) n->cpu.pc, longestMs, longestField);
 	if (getenv("N64PROF")) {
 		struct timespec mc;
 		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mc);
