@@ -2702,6 +2702,7 @@ static void submit(struct N64* n, struct RDP* r, const uint64_t* w, int op, int 
 #include "apply.comp.h"
 #include "hifill.comp.h"
 #include "rdp.comp.h"
+#include "small_rdp.comp.h"
 
 enum {
 	GPU_PRIM_SIZE = 26, GPU_TRI_SIZE = 35, GPU_TILE_FIELDS = 15, GPU_STATE_SIZE = 19 + 8 * GPU_TILE_FIELDS + 4,
@@ -2758,6 +2759,8 @@ struct Gpu {
 	bool stateDirty, tmemDirty;
 	// A primitive in the batch reaches the image's last column or past it.
 	bool edge;
+	// The RDP's program reads and writes RDRAM and TMEM a byte and a halfword at a time.
+	bool small;
 	int32_t* upload;
 	size_t uploadCap;
 	uint8_t page[RDRAM_SIZE >> 12];
@@ -2828,7 +2831,12 @@ static struct Gpu* gpuCreate(struct N64* n) {
 	}
 	g->d = d;
 	enum GfxBindingType const s = GFX_BIND_STORAGE;
-	g->drawProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(rdp_comp), .bindings = { s, s, s, s, [6] = s },
+	// Access RDRAM and TMEM a byte or halfword at a time when the GPU supports it. N64_RDP_SMALL=0 turns
+	// that off.
+	const char* small = getenv("N64_RDP_SMALL");
+	g->small = gfxCaps(d)->smallStorage && !(small && !strcmp(small, "0"));
+	struct GfxCode const code = g->small ? (struct GfxCode) GFX_CODE(small_rdp_comp) : (struct GfxCode) GFX_CODE(rdp_comp);
+	g->drawProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = code, .bindings = { s, s, s, s, [6] = s },
 	                                                                .constantBytes = 64, .specs = 3, .name = "armN64's GPU RDP" });
 	g->gatherProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(gather_comp), .bindings = { s, [5] = s },
 	                                                                  .constantBytes = 16, .name = "armN64's GPU RDP gather" });
@@ -2846,7 +2854,7 @@ static struct Gpu* gpuCreate(struct N64* n) {
 	if (!g->gatherProgram || !g->applyProgram) {
 		fprintf(stderr, "GPU RDP loads of drawn texels unavailable (%s)\n", gfxError(d));
 	}
-	fprintf(stderr, "GPU RDP on %s\n", gfxCaps(d)->renderer);
+	fprintf(stderr, "GPU RDP on %s%s\n", gfxCaps(d)->renderer, g->small ? ", 8- and 16-bit storage" : "");
 	memset(g->patch, 0xFF, sizeof(g->patch));
 	g->stateDirty = g->tmemDirty = true;
 	return g;

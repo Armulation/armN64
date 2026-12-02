@@ -1,4 +1,8 @@
 #version 450
+#ifdef SMALL_STORAGE
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#endif
 // Copyright (c) 2026 Magnominus
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE.
@@ -11,6 +15,18 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(std430, set = 0, binding = 0) buffer Rdram { uint rdram[]; };
 layout(std430, set = 0, binding = 1) buffer Tmem { uint tmem[]; };
+#ifdef SMALL_STORAGE
+// The same two buffers, accessed a byte or a halfword at a time (8- and 16-bit storage, Vulkan only).
+// A store leaves its neighbours alone, so pixels that share a word need no atomics, and each pixel is
+// written back on its own.
+layout(std430, set = 0, binding = 0) buffer Rdram8 { uint8_t rdram8[]; };
+layout(std430, set = 0, binding = 0) buffer Rdram16 { uint16_t rdram16[]; };
+layout(std430, set = 0, binding = 1) buffer Tmem8 { uint8_t tmem8[]; };
+layout(std430, set = 0, binding = 1) buffer Tmem16 { uint16_t tmem16[]; };
+const bool SMALL = true;
+#else
+const bool SMALL = false;
+#endif
 layout(std430, set = 0, binding = 2) buffer Data { int data[]; };
 layout(std430, set = 0, binding = 3) writeonly buffer Last { uint lastOut[]; };
 // The high-resolution images. Only HIRES uses them; without it a placeholder is bound.
@@ -100,29 +116,50 @@ ivec4 unpackColor(int v) {
 
 // ---- RDRAM, bytes in the host's order (little endian words)
 
+// Swaps a halfword's two bytes. RDRAM keeps the N64's (big-endian) byte order.
+uint swap16(uint v) {
+	return (v >> 8) | (v & 255u) << 8;
+}
+
 uint rbyte(uint a) {
 	a &= RDRAM_MASK;
+#ifdef SMALL_STORAGE
+	return uint(rdram8[a]);
+#else
 	return (rdram[a >> 2] >> ((a & 3u) * 8u)) & 255u;
+#endif
 }
 
 void wbyte(uint a, uint v) {
 	a &= RDRAM_MASK;
+#ifdef SMALL_STORAGE
+	rdram8[a] = uint8_t(v & 255u);
+#else
 	uint s = (a & 3u) * 8u;
 	atomicAnd(rdram[a >> 2], ~(255u << s));
 	atomicOr(rdram[a >> 2], (v & 255u) << s);
+#endif
 }
 
 // Big-endian halfword at an even address.
 uint rhalf(uint a) {
+#ifdef SMALL_STORAGE
+	return swap16(uint(rdram16[(a & RDRAM_MASK) >> 1]));
+#else
 	return rbyte(a) << 8 | rbyte(a + 1u);
+#endif
 }
 
 void whalf(uint a, uint v) {
 	a &= RDRAM_MASK;
+#ifdef SMALL_STORAGE
+	rdram16[a >> 1] = uint16_t(swap16(v & 0xFFFFu));
+#else
 	uint s = (a & 3u) * 8u;
-	uint bits = ((v >> 8) & 255u) | (v & 255u) << 8;
+	uint bits = swap16(v & 0xFFFFu);
 	atomicAnd(rdram[a >> 2], ~(0xFFFFu << s));
 	atomicOr(rdram[a >> 2], bits << s);
+#endif
 }
 
 // ---- 64-bit values as (low, high)
@@ -211,13 +248,21 @@ uint hiddenAt() {
 }
 
 uint rhiddenAt(uint a) {
+#ifdef SMALL_STORAGE
+	return uint(rdram8[a]) & 3u;
+#else
 	return (rdram[a >> 2] >> ((a & 3u) * 8u)) & 3u;
+#endif
 }
 
 void whiddenAt(uint a, uint v) {
+#ifdef SMALL_STORAGE
+	rdram8[a] = uint8_t(v & 3u);
+#else
 	uint s = (a & 3u) * 8u;
 	atomicAnd(rdram[a >> 2], ~(255u << s));
 	atomicOr(rdram[a >> 2], (v & 3u) << s);
+#endif
 }
 
 uint rhidden() {
@@ -324,7 +369,20 @@ void writePixel(int x, int y, ivec4 c) {
 
 uint tmemByte(int addr) {
 	int a = gTmem * 4096 + (addr & 0xFFF);
+#ifdef SMALL_STORAGE
+	return uint(tmem8[a]);
+#else
 	return (tmem[a >> 2] >> (uint(a & 3) * 8u)) & 255u;
+#endif
+}
+
+// A big-endian halfword at an even address.
+uint tmemHalf(int addr) {
+#ifdef SMALL_STORAGE
+	return swap16(uint(tmem16[(gTmem * 4096 + (addr & 0xFFF)) >> 1]));
+#else
+	return tmemByte(addr) << 8 | tmemByte(addr + 1);
+#endif
 }
 
 int tileField(int t, int f) {
@@ -336,7 +394,7 @@ const int T_MASKT = 8, T_SHIFTS = 9, T_SHIFTT = 10, T_SL = 11, T_TL = 12, T_SH =
 
 ivec4 tlutColor(int index) {
 	int a = 0x800 + index * 8;
-	int v = int(tmemByte(a) << 8 | tmemByte(a + 1));
+	int v = int(tmemHalf(a));
 	if (((omHi >> 14) & 1u) != 0u) {
 		return ivec4(v >> 8, v >> 8, v >> 8, v & 255);
 	}
@@ -381,7 +439,7 @@ ivec4 texel(int t, int s, int tt) {
 	}
 	if (HAS_T16 && size == 2) {
 		int a = (base + s * 2) ^ swap;
-		int v = int(tmemByte(a) << 8 | tmemByte(a + 1));
+		int v = int(tmemHalf(a));
 		if (format == 3) {
 			return ivec4(v >> 8, v >> 8, v >> 8, v & 255);
 		}
@@ -396,7 +454,8 @@ ivec4 texel(int t, int s, int tt) {
 	}
 	int a = (base & 0x7FF) + s * 2;
 	a ^= swap;
-	return ivec4(int(tmemByte(a)), int(tmemByte(a + 1)), int(tmemByte(a + 0x800)), int(tmemByte(a + 0x801)));
+	uint rg = tmemHalf(a), ba = tmemHalf(a + 0x800);
+	return ivec4(int(rg >> 8), int(rg & 255u), int(ba >> 8), int(ba & 255u));
 }
 
 int wrapCoord(int c, int shift, int lo, int hi, int cm, int mask, out int frac) {
@@ -1342,7 +1401,7 @@ void main() {
 			storePixel();
 		}
 	} else {
-		if (u(10) == 0) {
+		if (SMALL || u(10) == 0) {
 			if (count > 0) {
 				storePixel();
 			}

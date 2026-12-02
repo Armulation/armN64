@@ -64,6 +64,9 @@ armulators_spirv(n64 src/shaders/rdp.comp src/shaders/vi.comp src/shaders/gather
 armulators_spirv(n64 src/shaders/draw.frag DEFINES DEPTH PREFIX depth_)
 armulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH PREFIX fetch_)
 armulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH DEPTH PREFIX fetch_depth_)
+# A GPU RDP variant that reads and writes RDRAM and TMEM a byte or halfword at a time (8- and 16-bit
+# storage). Vulkan only.
+armulators_spirv(n64 src/shaders/rdp.comp DEFINES SMALL_STORAGE PREFIX small_ VULKAN 1.1)
 target_link_libraries(n64 armulators-gfx)
 set(ARMN64_LINKER_LANGUAGE CXX)
 
