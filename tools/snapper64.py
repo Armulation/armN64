@@ -51,7 +51,7 @@ GROUPS = [
 
 # The configurations, each at lle, hle and fle. The CPU renderer (rdp.c) is exact. The GPU renderer
 # (glr.c) runs on GL and on Vulkan at its native scale, with and without framebuffer fetch (blending in
-# the shader).
+# the shader). The GPU RDP (rdp.c's compute shader, also exact) runs with the VI on it, on GL and Vulkan.
 CONFIGS = {}
 for accuracy in ('lle', 'hle', 'fle'):
 	suffix = '' if accuracy == 'lle' else '-' + accuracy
@@ -61,6 +61,8 @@ for accuracy in ('lle', 'hle', 'fle'):
 		gpu = dict(base, N64_RDP_GL=device, N64_GL_SCALE='1')
 		CONFIGS[name + suffix] = gpu
 		CONFIGS[name + '-nofetch' + suffix] = dict(gpu, N64_GL_FETCH='0')
+	for name, device in (('rdp-gl', '1'), ('rdp-vk', 'vk')):
+		CONFIGS[name + suffix] = dict(base, N64_RDP_GPU=device, N64_VI_GPU=device)
 
 # Controller 1 holds A (Run All) twice. The menu is up by the first press, and by the second the tests
 # are running and ignore A.
