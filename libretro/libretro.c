@@ -17,7 +17,6 @@
 #include "games.h"
 #include "paks.h"
 #include "stick.h"
-#include "vkpresent.h"
 
 #include <dirent.h>
 #ifndef __ANDROID__
@@ -94,8 +93,6 @@ static bool hwWanted, hwReady, viInContext;
 static bool contextGiven, ownContext;
 // A Vulkan frontend taking the pictures of the core's own GL context, which stands in for a frontend's
 // (current while the core runs).
-static bool vkFrontend;
-static struct Gles* vkGles;
 // With Renderer Vulkan, the GPU renderer's device: gfx's Vulkan on the frontend's device. The core owns
 // it and lends it to the renderer, and the pictures go to the frontend through it.
 static GfxDevice* vulkanDevice;
@@ -480,8 +477,9 @@ static const char* settings(const char* name) {
 	if (!strcmp(name, "N64_JIT") || !strcmp(name, "N64_RSPJIT")) {
 		return "1";
 	}
+	// On the frontend's Vulkan device, run the GPU renderer or the GPU RDP, whichever the option picks.
 	if ((!strcmp(name, "N64_RDP_GL") || !strcmp(name, "N64_RDP_GPU")) && vulkanContext) {
-		return !strcmp(name, "N64_RDP_GL") && hwWanted && !strcmp(renderer(), "gl") ? "vk" : "0";
+		return hwWanted && !strcmp(renderer(), strcmp(name, "N64_RDP_GL") ? "gpu" : "gl") ? "vk" : "0";
 	}
 	if (!strcmp(name, "N64_RDP_GL") || !strcmp(name, "N64_RDP_GPU")) {
 		return hwWanted && !strcmp(renderer(), strcmp(name, "N64_RDP_GL") ? "gpu" : "gl") ? "1" : "0";
@@ -898,6 +896,10 @@ static void vulkanDestroy(void) {
 		glrDestroy(machine->glr);
 		machine->glr = NULL;
 	}
+	// Bring back the GPU RDP's and the VI's work too.
+	if (machine) {
+		n64GpuRelease(machine);
+	}
 	hwReady = false;
 	if (vulkanDevice) {
 		gfxDestroyTexture(vulkanDevice, cpuPicture);
@@ -908,12 +910,13 @@ static void vulkanDestroy(void) {
 	vulkan = NULL;
 }
 
-// Asks for a Vulkan context for the GPU renderer, when the option asks for it or the frontend draws with
-// Vulkan. If the frontend lets the core say, its device is made with what gfx draws better with.
+// Asks for a Vulkan context for the GPU renderer or the GPU RDP, when the option asks for it or the
+// frontend draws with Vulkan. If the frontend lets the core say, its device is made with what gfx draws
+// better with.
 static bool askVulkanContext(void) {
 	unsigned preferred = RETRO_HW_CONTEXT_NONE;
 	environment(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
-	if (strcmp(renderer(), "gl") || (!optionIs(environment, "armn64_renderer", "vulkan") && preferred != RETRO_HW_CONTEXT_VULKAN)) {
+	if (!strcmp(renderer(), "cpu") || (!optionIs(environment, "armn64_renderer", "vulkan") && preferred != RETRO_HW_CONTEXT_VULKAN)) {
 		return false;
 	}
 	hw = (struct retro_hw_render_callback) { 0 };
@@ -982,73 +985,6 @@ static bool askHardwareContext(void) {
 	return true;
 }
 
-static void* vkGlProc(const char* name) {
-	return glesProc(vkGles, name);
-}
-
-// The frontend's Vulkan context made (again): the pictures go to its images from the core's GL context.
-static void vkReset(void) {
-	glesUse(vkGles);
-	if (vkPresentReset(environment, vkGlProc)) {
-		glReady(vkGlProc);
-		logMessage(RETRO_LOG_INFO, vkPresentShared() ? "Vulkan: the GL pictures go to the frontend's images in place"
-		                                             : "Vulkan: the GL pictures are read back into the frontend's images");
-	} else {
-		logMessage(RETRO_LOG_ERROR, "the frontend's Vulkan context can't take the core's pictures");
-	}
-	glesYield();
-}
-
-static void vkDestroy(void) {
-	if (vkGles) {
-		glesUse(vkGles);
-	}
-	vkPresentDestroy(vkGles != NULL);
-	if (vkGles) {
-		hwDestroy();
-		glesYield();
-	}
-	hwReady = false;
-}
-
-// A Vulkan frontend: a GL context of the core's own takes the place of a frontend's, and its pictures
-// go to Vulkan images the frontend shows.
-static bool askVulkanPresent(void) {
-	char error[256];
-	vkGles = glesCreateContext(error, sizeof(error));
-	if (!vkGles) {
-		return false;
-	}
-	glesYield();
-	hw = (struct retro_hw_render_callback) { 0 };
-	hw.context_reset = vkReset;
-	hw.context_destroy = vkDestroy;
-	if (!vkPresentAsk(environment, &hw)) {
-		hw.context_type = RETRO_HW_CONTEXT_NONE;
-		glesDestroy(vkGles);
-		glesYield();
-		vkGles = NULL;
-		return false;
-	}
-	glesFrontend(vkGlProc);
-	return true;
-}
-
-// The game's end: the Vulkan frontend's images and the GL context.
-static void vkEnd(void) {
-	if (!vkGles) {
-		return;
-	}
-	glesUse(vkGles);
-	vkPresentDestroy(true);
-	hwDestroy();
-	glesDestroy(vkGles);
-	glesYield();
-	vkGles = NULL;
-	vkFrontend = false;
-	glesFrontend(NULL);
-}
-
 static void setGeometry(int width, int height);
 
 // The columns and rows hidden at each edge of a picture made at k times its size (Crop Overscan).
@@ -1078,19 +1014,16 @@ static struct Crop overscan(int width, int height, int k) {
 	return (struct Crop) { side[0], side[1], side[2], side[3] };
 }
 
-// Returns the frontend's framebuffer for a picture of width by height. With a GL frontend it's GL's,
-// whose rows run bottom first, so the picture goes in upside down. With a Vulkan frontend it's an image
-// shared with the core's GL context, top row first. Returns 0 when there is none.
+// Returns the frontend's GL framebuffer for a picture of width by height. Its rows run bottom first, so
+// the picture goes in upside down.
 static unsigned frontendFramebuffer(int width, int height, bool* flip) {
-	*flip = !vkFrontend;
-	return vkFrontend ? vkPresentTarget(width, height) : (unsigned) hw.get_current_framebuffer();
+	(void) width, (void) height;
+	*flip = true;
+	return (unsigned) hw.get_current_framebuffer();
 }
 
-// The picture drawn to the frontend's framebuffer goes out (with Vulkan, its image handed over).
+// Sends out the picture drawn in the frontend's framebuffer.
 static void frontendShow(unsigned width, unsigned height) {
-	if (vkFrontend) {
-		vkPresentSubmit();
-	}
 	videoRefresh(RETRO_HW_FRAME_BUFFER_VALID, width, height, 0);
 }
 
@@ -1126,10 +1059,6 @@ static void present(int width, int height) {
 	}
 	bool flip;
 	unsigned const target = frontendFramebuffer(w * up, h * up, &flip);
-	if (vkFrontend && !target) {
-		videoRefresh(NULL, (unsigned) (w * up), (unsigned) (h * up), 0);
-		return;
-	}
 	gl.Disable(GL_SCISSOR_TEST);
 	gl.BindTexture(GL_TEXTURE_2D, presentTexture);
 	if (width > presentWidth || height > presentHeight) {
@@ -1161,10 +1090,6 @@ static void presentPicture(GfxTexture* picture, int width, int height) {
 	}
 	bool flip;
 	unsigned const target = frontendFramebuffer(w, h, &flip);
-	if (vkFrontend && !target) {
-		videoRefresh(NULL, (unsigned) w, (unsigned) h, 0);
-		return;
-	}
 	gl.Disable(GL_SCISSOR_TEST);
 	gl.BindFramebuffer(GL_READ_FRAMEBUFFER, pictureFramebuffer);
 	gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gfxGlTexture(picture), 0);
@@ -1191,10 +1116,6 @@ static void presentGl(GfxTexture* picture, int x, int y, int width, int height) 
 	}
 	bool flip;
 	unsigned const target = frontendFramebuffer(w, h, &flip);
-	if (vkFrontend && !target) {
-		videoRefresh(NULL, (unsigned) w, (unsigned) h, 0);
-		return;
-	}
 	gl.Disable(GL_SCISSOR_TEST);
 	gl.BindFramebuffer(GL_READ_FRAMEBUFFER, pictureFramebuffer);
 	gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gfxGlTexture(picture), 0);
@@ -1397,8 +1318,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 		environment(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
 		ownContext = preferred == RETRO_HW_CONTEXT_VULKAN || preferred == RETRO_HW_CONTEXT_NONE;
 		hw.context_type = RETRO_HW_CONTEXT_NONE;
-		contextGiven = vkFrontend = preferred == RETRO_HW_CONTEXT_VULKAN && askVulkanPresent();
-		if (!contextGiven && preferred == RETRO_HW_CONTEXT_VULKAN) {
+		if (preferred == RETRO_HW_CONTEXT_VULKAN) {
 			contextGiven = vulkanContext = askVulkanContext();
 		}
 	}
@@ -1489,13 +1409,9 @@ void retro_unload_game(void) {
 	cheatCart = cheatFlashReady = false;
 	diskSave();
 	transferPaksSave();
-	if (vkFrontend) {
-		glesUse(vkGles);
-	}
 	n64Destroy(machine);
 	glesYield();
 	machine = NULL;
-	vkEnd();
 	free(game);
 	free(ipl);
 	free(ramView);
@@ -1510,9 +1426,6 @@ void retro_reset(void) {
 	diskSave();
 	transferPaksSave();
 	topSaveFlush();
-	if (vkFrontend) {
-		glesUse(vkGles);
-	}
 	n64Destroy(machine);
 	glesYield();
 	chooseRenderer();
@@ -1950,9 +1863,7 @@ static void applyOptions(void) {
 	diskSave();
 	transferPaksSave();
 	n64Destroy(machine);
-	if (!vkFrontend) {
-		glesYield();
-	}
+	glesYield();
 	rebuilding = true;
 	machine = startMachine();
 	rebuilding = false;
@@ -1983,10 +1894,6 @@ void retro_run(void) {
 	if (!machine) {
 		return;
 	}
-	// The core's GL context in a Vulkan frontend's place: current for the run, the options' rebuild too.
-	if (vkFrontend) {
-		glesUse(vkGles);
-	}
 	optionsRefresh(environment);
 	applyOptions();
 	if (!saveGiven) {
@@ -2008,11 +1915,11 @@ void retro_run(void) {
 		}
 	}
 	bool shared = hw.context_type != RETRO_HW_CONTEXT_NONE;
-	// The core's own context is current for the run (a Vulkan frontend's made current above).
-	bool const own = !shared || vkFrontend;
+	// The core's own context is current for the run.
+	bool const own = !shared;
 	if (!shared) {
 		glesResume();
-	} else if (hwReady && !vkFrontend) {
+	} else if (hwReady) {
 		// The frontend drew in this context since the last frame.
 		glrForget(machine);
 	}
@@ -2121,11 +2028,9 @@ bool retro_serialize(void* data, size_t size) {
 	bool own = hw.context_type == RETRO_HW_CONTEXT_NONE;
 	if (own) {
 		glesResume();
-	} else if (vkFrontend) {
-		glesUse(vkGles);
 	}
 	bool saved = n64StateSave(machine, data, size, quickState());
-	if (own || vkFrontend) {
+	if (own) {
 		glesYield();
 	}
 	return saved;
@@ -2138,11 +2043,9 @@ bool retro_unserialize(const void* data, size_t size) {
 	bool own = hw.context_type == RETRO_HW_CONTEXT_NONE;
 	if (own) {
 		glesResume();
-	} else if (vkFrontend) {
-		glesUse(vkGles);
 	}
 	bool loaded = n64StateLoad(machine, data, size, quickState());
-	if (own || vkFrontend) {
+	if (own) {
 		glesYield();
 	}
 	// The state's saves stand (the save file takes them on the next run).
