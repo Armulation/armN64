@@ -198,6 +198,9 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "armn64_gl_seal", "Seal Edges", NULL,
 	  "Opaque triangles reach half a pixel further, closing cracks the background shows through.",
 	  NULL, "gl", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
+	{ "armn64_gl_coverage", "Edge Coverage", NULL,
+	  "The console's own edge antialiasing, worked out as the N64 does (with framebuffer fetch). Auto: at Native only, where it's exact; on an Adreno 610 it costs about 12% of OoT's speed on OpenGL and 4% on Vulkan, and much more at higher resolutions.",
+	  NULL, "gl", { { "auto", "Auto (Native Only)" }, { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "auto" },
 	{ "armn64_gl_shaders", "Shader Accuracy", NULL,
 	  "Fast: simpler shaders for weak GPUs; colors and textures can differ slightly from the console.",
 	  NULL, "gl", { { "accurate", "Accurate" }, { "fast", "Fast" }, { NULL, NULL } }, "accurate" },
@@ -353,6 +356,7 @@ static bool showOptions(void) {
 		{ "armn64_gl_shaders", gl },
 		{ "armn64_gl_msaa", gl },
 		{ "armn64_gl_seal", gl },
+		{ "armn64_gl_coverage", gl },
 		{ "armn64_vi_filters", !gl },
 		{ "armn64_gfx_rsp", true },
 		{ "armn64_hle_timing", !optionIs(environment, "armn64_gfx_rsp", "rsp") },
@@ -512,6 +516,10 @@ static const char* settings(const char* name) {
 	if (!strcmp(name, "N64_GL_FILTER")) {
 		const char* v = optionValue(environment, "armn64_gl_filter");
 		return v ? v : "console";
+	}
+	// Empty for Auto, which leaves it to the renderer (its choice at Native).
+	if (!strcmp(name, "N64_GL_COVERAGE")) {
+		return optionIs(environment, "armn64_gl_coverage", "enabled") ? "1" : optionIs(environment, "armn64_gl_coverage", "disabled") ? "0" : "";
 	}
 	if (!strcmp(name, "N64_GL_SEAL")) {
 		return optionIs(environment, "armn64_gl_seal", "enabled") ? "1" : "0";
@@ -1783,7 +1791,7 @@ static bool pakManager(bool shared) {
 static const char* const madeWith[] = { "N64_ACCURACY", "N64_OVERCLOCK", "N64_GPU_SCALE", "N64_GL_SCALE", "N64_GL_SCALING", "N64_SLICE", "N64_RDP_GL",
 	                                    "N64_RDP_GPU", "N64_VI_GPU", "N64_GFX_RSP", "N64_HLE_TIMING", "N64_RSP_THREAD", "N64_GL_FB_EFFECTS",
 	                                    "N64_GL_MSAA", "N64_WIDESCREEN", "N64_GL_FILTER", "N64_GL_SEAL", "N64_GL_SHADERS", "N64_FRAMESKIP",
-	                                    "N64_RDP_THREADS" };
+	                                    "N64_RDP_THREADS", "N64_GL_COVERAGE" };
 static char madeValues[sizeof(madeWith) / sizeof(*madeWith)][16];
 
 // booted: the Expansion Pak's too, for a machine that boots.

@@ -2703,10 +2703,11 @@ struct Glr* glrCreate(struct N64* n) {
 	g->seal = seal && *seal == '1' ? 0.5f : 0;
 	const char* fetch = settingOf(n, "N64_GL_FETCH");
 	g->fetch = caps->framebufferFetch && !(fetch && *fetch == '0');
-	// The coverage model is on by default at the native scale, where it matches the RDP exactly and costs
-	// little, since the emulation thread is what limits the speed there. At larger scales it is the RDP's
-	// coverage as if it drew at that scale, and Adreno takes much longer for OoT's pictures.
-	// N64_GL_COVERAGE=1 turns it on at any scale, and 0 turns it off.
+	// The coverage model is on by default at the native scale, where it matches the RDP exactly. At
+	// larger scales it is the RDP's coverage as if it drew at that scale, and Adreno takes much longer
+	// for OoT's pictures. Even at native it slows OoT down on Adreno, more on GL than on Vulkan.
+	// N64_GL_COVERAGE (the core's Edge Coverage option) set to 1 turns it on at any scale, and 0 turns it
+	// off.
 	const char* coverage = settingOf(n, "N64_GL_COVERAGE");
 	g->cover = g->fetch && (coverage && *coverage ? *coverage != '0' : g->scale == 1);
 	const char* msaa = settingOf(n, "N64_GL_MSAA");

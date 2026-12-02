@@ -73,6 +73,7 @@ effect while the game runs, the Expansion Pak's when the game restarts.
 | GL Renderer | Texture Filtering | Console, Smooth, Sharp |
 | | Anti-Aliasing | Off, 2x, 4x, 8x |
 | | Seal Edges | Off, On |
+| | Edge Coverage | Auto (Native only), On, Off |
 | | Shader Accuracy | Accurate, Fast |
 | | Framebuffer Effects | Exact, Fast |
 | | Shader Precompile | On, Off |
