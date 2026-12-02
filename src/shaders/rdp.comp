@@ -1,71 +1,54 @@
-#version 310 es
+#version 450
 // Copyright (c) 2026 Magnominus
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE.
 // Parts follow paraLLEl-RDP (Copyright (c) 2020 Themaister), under the MIT license: see
 // LICENSES/paraLLEl-RDP.txt.
-// The RDP's pixel work (rdp.c) on the GPU: a workgroup draws a 16x16 tile of the picture, each
-// invocation one pixel, through the tile's primitives in command order. Same integer arithmetic as
-// rdp.c; the CPU works out triangle spans and each row's starting attributes (64-bit).
-precision highp int;
+// The RDP's pixel work (rdp.c) on the GPU. Each workgroup draws a 16x16 tile of the picture, one pixel
+// per invocation, going through the tile's primitives in command order. It uses the same integer
+// arithmetic as rdp.c. The CPU works out triangle spans and each row's starting attributes (64-bit).
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(std430, binding = 0) buffer Rdram { uint rdram[]; };
-layout(std430, binding = 1) buffer Tmem { uint tmem[]; };
-layout(std430, binding = 2) buffer Data { int data[]; };
-layout(std430, binding = 3) writeonly buffer Last { uint lastOut[]; };
+layout(std430, set = 0, binding = 0) buffer Rdram { uint rdram[]; };
+layout(std430, set = 0, binding = 1) buffer Tmem { uint tmem[]; };
+layout(std430, set = 0, binding = 2) buffer Data { int data[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Last { uint lastOut[]; };
+// The high-resolution images. Only HIRES uses them; without it a placeholder is bound.
+layout(std430, set = 0, binding = 6) buffer HiImages { uint hiImage[]; };
 
 // 0 bins, 1 bin lists, 2 first tile x, 3 first tile y, 4 tiles across, 5 lastOut base, 6 color image,
-// 7 its width, 8 its pixel size, 9 depth image, 10 16-bit pixels stored a word at a time; with F_HIRES
-// 11 the scale, 12 and 13 the color and depth images' first index in hiImage (-1 for none), 14 the
-// rows they hold
-uniform int u[16];
+// 7 its width, 8 its pixel size, 9 depth image, 10 16-bit pixels stored a word at a time. With HIRES,
+// 11 is the scale, 12 and 13 the color and depth images' first index in hiImage (-1 for none), and 14
+// the rows they hold.
+// Packed as ivec4s because GL's uniform block for push constants puts int array elements 16 bytes apart.
+layout(push_constant) uniform Push {
+	ivec4 words[4];
+};
+int u(int i) { return words[i >> 2][i & 3]; }
 
-// What the batch's primitives use (rdp.c gpuFeatures): the compiler leaves out the rest. Without
-// these defines the shader draws everything.
-#ifndef F_TRI
-#define F_TRI 1
-#define F_TEXRECT 1
-#define F_FILL 1
-#define F_RECT 1
-#define F_SHADE 1
-#define F_ZTRI 1
-#define F_TEX 1
-#define F_LOD 1
-#define F_PERSP 1
-#define F_TWO 1
-#define F_COPY 1
-#define F_BILERP 1
-#define F_CONV 1
-#define F_ZBUF 1
-#define F_TLUT 1
-#define F_T4 1
-#define F_T8 1
-#define F_T16 1
-#define F_YUV 1
-#define F_T32 1
-#define F_CSIZE 0
-#endif
-#ifndef F_HIRES
-#define F_HIRES 0
-#endif
-const bool HAS_TRI = F_TRI != 0, HAS_TEXRECT = F_TEXRECT != 0, HAS_FILL = F_FILL != 0, HAS_RECT = F_RECT != 0;
-const bool HAS_SHADE = F_SHADE != 0, HAS_ZTRI = F_ZTRI != 0, HAS_TEX = F_TEX != 0, HAS_LOD = F_LOD != 0;
-const bool HAS_PERSP = F_PERSP != 0, HAS_TWO = F_TWO != 0, HAS_COPY = F_COPY != 0, HAS_BILERP = F_BILERP != 0;
-const bool HAS_CONV = F_CONV != 0, HAS_ZBUF = F_ZBUF != 0, HAS_TLUT = F_TLUT != 0;
-// The picture at u[11] times the resolution, beside the native one in RDRAM: each invocation one of a
-// pixel's u[11] by u[11] parts, drawn at its centre into the high-resolution images (pixels as RDRAM
-// holds them, the hidden bits above 16-bit ones).
-const bool HIRES = F_HIRES != 0;
-#if F_HIRES
-layout(std430, binding = 6) buffer HiImages { uint hiImage[]; };
-#endif
+// What the batch's primitives use (rdp.c gpuFeatures), one bit each in FEATURES, so the compiler can
+// leave out the rest. Everything is on by default.
+layout(constant_id = 0) const uint FEATURES = 0xFFFFFu;
+// The color image's pixel size (1 to 3) if the variant fixes it, else 0 to use the batch's, u(8).
+layout(constant_id = 1) const int F_CSIZE = 0;
+// Draws the picture at u(11) times the resolution, alongside the native one in RDRAM. Each invocation
+// handles one of a pixel's u(11) by u(11) parts, drawn at its centre into the high-resolution images.
+// Those hold pixels the way RDRAM does, with the hidden bits above 16-bit ones.
+layout(constant_id = 2) const bool HIRES = false;
+const bool HAS_TRI = (FEATURES & 0x1u) != 0u, HAS_TEXRECT = (FEATURES & 0x2u) != 0u, HAS_FILL = (FEATURES & 0x4u) != 0u;
+const bool HAS_RECT = (FEATURES & 0x8u) != 0u, HAS_SHADE = (FEATURES & 0x10u) != 0u, HAS_ZTRI = (FEATURES & 0x20u) != 0u;
+const bool HAS_TEX = (FEATURES & 0x40u) != 0u, HAS_LOD = (FEATURES & 0x80u) != 0u, HAS_PERSP = (FEATURES & 0x100u) != 0u;
+const bool HAS_TWO = (FEATURES & 0x200u) != 0u, HAS_COPY = (FEATURES & 0x400u) != 0u, HAS_BILERP = (FEATURES & 0x800u) != 0u;
+const bool HAS_CONV = (FEATURES & 0x1000u) != 0u, HAS_ZBUF = (FEATURES & 0x2000u) != 0u, HAS_TLUT = (FEATURES & 0x4000u) != 0u;
+const bool HAS_T4 = (FEATURES & 0x8000u) != 0u, HAS_T8 = (FEATURES & 0x10000u) != 0u, HAS_T16 = (FEATURES & 0x20000u) != 0u;
+const bool HAS_YUV = (FEATURES & 0x40000u) != 0u, HAS_T32 = (FEATURES & 0x80000u) != 0u;
+
 int gK = 1, gSi = 0, gSj = 0, gHiAt = 0;
 bool gHiIn = false;
 
-// The color image's pixel size: fixed for the variant, else the batch's.
+// The color image's pixel size, fixed by the variant or else taken from the batch.
 int colorSize() {
-	return F_CSIZE != 0 ? F_CSIZE : u[8];
+	return F_CSIZE != 0 ? F_CSIZE : u(8);
 }
 
 const uint RDRAM_MASK = 0x7FFFFFu;
@@ -213,10 +196,10 @@ int zDecompress(uint v) {
 	return zBase(e) + (m << zShift(e));
 }
 
-// ---- Framebuffer: in a batch the color and depth images stay put, and every pixel of them belongs
-// to one invocation (rdp.c draws on the CPU where rows or the two images run into each other), so
-// each invocation keeps its pixel's color and depth (big-endian values) and writes them back at the
-// end.
+// ---- Framebuffer. Within a batch the color and depth images don't move, and each of their pixels
+// belongs to one invocation. Where rows or the two images run into each other, rdp.c draws on the CPU
+// instead. So each invocation keeps its pixel's color and depth (as big-endian values) and writes them
+// back at the end.
 
 uint fbColor, fbZ, fbHidden, fbZHidden;
 bool colorDirty, zDirty;
@@ -250,8 +233,8 @@ uint rword(uint a) {
 }
 
 void loadPixel(int x, int y) {
-	uint i = uint(y * u[7] + x);
-	uint addr = uint(u[6]);
+	uint i = uint(y * u(7) + x);
+	uint addr = uint(u(6));
 	int size = colorSize();
 	if (size == 1) {
 		colorAt = (addr + i) & RDRAM_MASK;
@@ -264,32 +247,32 @@ void loadPixel(int x, int y) {
 		fbColor = rhalf(colorAt);
 		fbHidden = rhidden();
 	}
-	zAt = (uint(u[9]) + i * 2u) & (RDRAM_MASK & ~1u);
-#if F_HIRES
-	uint hc = hiImage[u[12] + gHiAt];
-	fbColor = size == 3 ? hc : hc & 0xFFFFu;
-	fbHidden = (hc >> 16) & 3u;
-	uint hz = HAS_ZBUF && u[13] >= 0 ? hiImage[u[13] + gHiAt] : 0u;
-	fbZ = hz & 0xFFFFu;
-	fbZHidden = (hz >> 16) & 3u;
-	colorDirty = zDirty = false;
-	return;
-#endif
-	fbZ = HAS_ZBUF && u[9] != 0 ? rhalf(zAt) : 0u;
-	fbZHidden = HAS_ZBUF && u[9] != 0 ? rhiddenAt(RDRAM_MASK + 1u + (zAt >> 1)) : 0u;
+	zAt = (uint(u(9)) + i * 2u) & (RDRAM_MASK & ~1u);
+	if (HIRES) {
+		uint hc = hiImage[u(12) + gHiAt];
+		fbColor = size == 3 ? hc : hc & 0xFFFFu;
+		fbHidden = (hc >> 16) & 3u;
+		uint hz = HAS_ZBUF && u(13) >= 0 ? hiImage[u(13) + gHiAt] : 0u;
+		fbZ = hz & 0xFFFFu;
+		fbZHidden = (hz >> 16) & 3u;
+		colorDirty = zDirty = false;
+		return;
+	}
+	fbZ = HAS_ZBUF && u(9) != 0 ? rhalf(zAt) : 0u;
+	fbZHidden = HAS_ZBUF && u(9) != 0 ? rhiddenAt(RDRAM_MASK + 1u + (zAt >> 1)) : 0u;
 	colorDirty = zDirty = false;
 }
 
 void storePixel() {
-#if F_HIRES
-	if (colorDirty) {
-		hiImage[u[12] + gHiAt] = colorSize() == 3 ? fbColor : fbColor | fbHidden << 16;
+	if (HIRES) {
+		if (colorDirty) {
+			hiImage[u(12) + gHiAt] = colorSize() == 3 ? fbColor : fbColor | fbHidden << 16;
+		}
+		if (HAS_ZBUF && zDirty && u(13) >= 0) {
+			hiImage[u(13) + gHiAt] = fbZ | fbZHidden << 16;
+		}
+		return;
 	}
-	if (HAS_ZBUF && zDirty && u[13] >= 0) {
-		hiImage[u[13] + gHiAt] = fbZ | fbZHidden << 16;
-	}
-	return;
-#endif
 	if (colorDirty) {
 		int size = colorSize();
 		if (size == 1) {
@@ -367,7 +350,7 @@ ivec4 texel(int t, int s, int tt) {
 	bool tlut = HAS_TLUT && ((omHi >> 15) & 1u) != 0u;
 	int format = tileField(t, T_FORMAT);
 	int size = tileField(t, T_SIZE);
-	if (F_T4 != 0 && size == 0) {
+	if (HAS_T4 && size == 0) {
 		int a = (base + (s >> 1)) ^ swap;
 		int v = int((s & 1) != 0 ? tmemByte(a) & 15u : tmemByte(a) >> 4);
 		if (format == 2 || tlut) {
@@ -380,7 +363,7 @@ ivec4 texel(int t, int s, int tt) {
 		int i = v * 17;
 		return ivec4(i, i, i, i);
 	}
-	if (F_T8 != 0 && size == 1) {
+	if (HAS_T8 && size == 1) {
 		int v = int(tmemByte((base + s) ^ swap));
 		if (format == 2 || tlut) {
 			return tlutColor(v);
@@ -390,13 +373,13 @@ ivec4 texel(int t, int s, int tt) {
 		}
 		return ivec4(v, v, v, v);
 	}
-	if (F_YUV != 0 && size == 2 && format == 1) {
+	if (HAS_YUV && size == 2 && format == 1) {
 		int a = (base & 0x7FF) + s;
 		int y = int(tmemByte((a ^ swap) | 0x800));
 		int u = int(tmemByte(((a & ~1) ^ swap) & 0x7FF)), v = int(tmemByte(((a | 1) ^ swap) & 0x7FF));
 		return ivec4(u - 128, v - 128, y, y);
 	}
-	if (F_T16 != 0 && size == 2) {
+	if (HAS_T16 && size == 2) {
 		int a = (base + s * 2) ^ swap;
 		int v = int(tmemByte(a) << 8 | tmemByte(a + 1));
 		if (format == 3) {
@@ -408,7 +391,7 @@ ivec4 texel(int t, int s, int tt) {
 		int cr = (v >> 11) & 31, cg = (v >> 6) & 31, cb = (v >> 1) & 31;
 		return ivec4(cr << 3 | cr >> 2, cg << 3 | cg >> 2, cb << 3 | cb >> 2, (v & 1) != 0 ? 255 : 0);
 	}
-	if (F_T32 == 0) {
+	if (!HAS_T32) {
 		return ivec4(0);
 	}
 	int a = (base & 0x7FF) + s * 2;
@@ -475,7 +458,8 @@ int texMask(int c, int mask, bool mirror) {
 	return c;
 }
 
-// The texels go through few texel() calls (a loop the compiler leaves alone): the shader stays small.
+// The texels go through few texel() calls, in a loop the compiler leaves rolled, so the shader stays
+// small.
 ivec4 sampleTile(int t, int s, int tt, bool bilerp) {
 	t &= 7;
 	bool quad = ((omHi >> 13) & 1u) != 0u, tlut = ((omHi >> 15) & 1u) != 0u, midMode = ((omHi >> 8) & 1u) != 0u;
@@ -529,7 +513,7 @@ ivec4 sampleTile(int t, int s, int tt, bool bilerp) {
 
 // ---- Combiner and blender
 
-// The inputs that aren't colors: one value for all three channels.
+// The inputs that aren't colors. Each gives one value for all three channels.
 int rgbScalar(int sel, int which) {
 	if (which == 0 && sel == 6) {
 		return 0x100;
@@ -604,7 +588,7 @@ ivec3 sign9v(ivec3 v) {
 	return v - ((v & 0x100) << 1);
 }
 
-// The texture convert unit (rdp.c convert): U, V, Y in red, green, blue to RGB.
+// The texture convert unit (rdp.c convert). Turns U, V and Y, held in red, green and blue, into RGB.
 ivec4 convertYuv(ivec4 c) {
 	int red = c.b + ((gKConv.x * c.g + 0x80) >> 8);
 	int green = c.b + ((gKConv.y * c.r + gKConv.z * c.g + 0x80) >> 8);
@@ -685,8 +669,8 @@ ivec4 blendInput(ivec4 pixel, ivec4 memory, int cycle) {
 	return o;
 }
 
-// The highest bit of v (16 bits) by smearing it down: Mesa gives 1 << findMSB(v) as -0x8000 for
-// 0x8000.
+// Returns the highest set bit of v (16 bits) by smearing it down. Mesa gives -0x8000 for
+// 1 << findMSB(v) when v is 0x8000.
 int normalizeHighest(int v) {
 	v |= v >> 1;
 	v |= v >> 2;
@@ -733,7 +717,7 @@ void shadePixel(int x, int y) {
 		pCombined = c;
 		if (cycle == 0) {
 			firstAlpha = c.a;
-			// rdp.c: the second cycle sees the pipelined texels.
+			// As in rdp.c, the second cycle sees the pipelined texels.
 			ivec4 swap = pTex0;
 			pTex0 = pTex1;
 			pTex1 = swap;
@@ -879,7 +863,8 @@ const ivec2 perspectiveTable[64] = ivec2[64](
 	ivec2(0x22b6, -74 * 4),  ivec2(0x226c, -74 * 4),  ivec2(0x2222, -72 * 4),  ivec2(0x21da, -71 * 4),  ivec2(0x2193, -70 * 4),  ivec2(0x214d, -69 * 4),
 	ivec2(0x2108, -67 * 4),  ivec2(0x20c5, -67 * 4),  ivec2(0x2082, -65 * 4),  ivec2(0x2041, -65 * 4));
 
-// rdp.c texCoords: s and t (the top 16 bits), with perspective times a table's reciprocal of w.
+// rdp.c texCoords. Takes the top 16 bits of s and t and, with perspective, multiplies them by w's
+// reciprocal from a table.
 ivec2 texCoords(int sS, int sT, int sW, bool persp) {
 	ivec2 st = ivec2(sS >> 16, sT >> 16);
 	if (HAS_PERSP && persp) {
@@ -991,7 +976,7 @@ void clearPixel() {
 
 void fillPixel(int x, int y) {
 	uint fill = uint(data[gS + S_FILL]);
-	int size = u[8];
+	int size = u(8);
 	colorDirty = true;
 	if (size == 1) {
 		fbColor = (fill >> ((3u - (colorAt & 3u)) * 8u)) & 255u;
@@ -1016,8 +1001,8 @@ int edgeSlope(int t, int f) {
 	return bitfieldExtract(int(uint(data[t + f]) >> 2), 0, 28) >> 1;
 }
 
-// A triangle's span on row y: its four sub-scanlines' left | right << 16 in eighths of a pixel
-// (0xFFFF where it has none).
+// A triangle's span on row y, as left | right << 16 for each of its four sub-scanlines, in eighths of a
+// pixel (0xFFFF where it has none).
 ivec4 rowSpan(int p, int y) {
 	int t = data[p + P_TRI];
 	int yl = data[t + T_YL], ym = data[t + T_YM], yh = data[t + T_YH];
@@ -1048,7 +1033,8 @@ ivec4 rowSpan(int p, int y) {
 	return allInvalid || allOver || allUnder ? ivec4(0xFFFF) : span;
 }
 
-// An attribute on the row: down the major edge a line at a time, back along x by its fraction.
+// Steps an attribute to the row: down the major edge one line at a time, then back along x by the
+// edge's fraction.
 int rowAttribute(int v, int de, int dyv, int dx, int dy, int xfrac, bool doOffset) {
 	int diff = 0;
 	if (doOffset) {
@@ -1063,8 +1049,8 @@ int sext16(int v) {
 	return bitfieldExtract(v, 0, 16);
 }
 
-// One primitive at the pixel: the attributes by kind, then one path for texturing, the level of
-// detail, and shading.
+// Draws one primitive at the pixel. The attributes depend on the kind, then a single path handles
+// texturing, the level of detail and shading.
 void drawPrim(int p, int x, int y, ivec4 span) {
 	int kind = data[p + P_KIND];
 	if (!(HAS_TRI && kind == KIND_TRIANGLE)) {
@@ -1085,7 +1071,8 @@ void drawPrim(int p, int x, int y, ivec4 span) {
 		int yh = data[t + T_YH];
 		int mask = 0;
 		if (HIRES) {
-			// The part's centre against the sub-scanline it lies on: all or nothing.
+			// Test the part's centre against the sub-scanline it lies on. It's either fully covered or not
+			// at all.
 			int k = ((2 * gSj + 1) * 4) / (2 * gK), e = x * 8 + ((2 * gSi + 1) * 8) / (2 * gK);
 			int l8 = span[k] & 0xFFFF, r8 = span[k] >> 16;
 			mask = e >= l8 && e < r8 ? 0xFF : 0;
@@ -1099,7 +1086,7 @@ void drawPrim(int p, int x, int y, ivec4 span) {
 				}
 			}
 		}
-		// A pixel is drawn when any sample is covered with antialiasing, else when the first is.
+		// With antialiasing a pixel is drawn if any sample is covered, otherwise only if the first one is.
 		if (mask == 0 || ((data[data[p + P_STATE] + S_OM_LO] & 8) == 0 && (mask & 1) == 0)) {
 			return;
 		}
@@ -1181,7 +1168,8 @@ void drawPrim(int p, int x, int y, ivec4 span) {
 		if (lod) {
 			pLodFrac = levelOfDetail(tile, st.x, st.y, sx.x, sx.y, sy.x, sy.y, t1, t2);
 		}
-		// Each cycle filters or converts from YUV; convert-one converts the first cycle's texel.
+		// Each cycle either filters or converts from YUV. With convert-one, the second cycle converts the
+		// first cycle's texel.
 		int cycleType = int(omHi >> 20) & 3;
 		bool filter0 = cycleType >= 2 || ((omHi >> 11) & 1u) != 0u, filter1 = ((omHi >> 10) & 1u) != 0u;
 		bool convertOne = HAS_CONV && ((omHi >> 9) & 1u) != 0u;
@@ -1241,7 +1229,7 @@ shared uint bestKey;
 shared ivec4 spans[256];
 shared uint colorOut[256], zOut[256];
 
-// A halfword and its hidden byte into the word at index w, when dirty.
+// Merges a halfword and its hidden byte into the word at index w, if they're dirty.
 uint putHalf(uint word, uint v, int k) {
 	uint s = uint(k & 1) * 16u;
 	return (v & (1u << 18)) == 0u ? word : (word & ~(0xFFFFu << s)) | (((v >> 8) & 255u) | (v & 255u) << 8) << s;
@@ -1252,8 +1240,9 @@ uint putHidden(uint word, uint v, int k) {
 	return (v & (1u << 18)) == 0u ? word : (word & ~(255u << s)) | ((v >> 16) & 3u) << s;
 }
 
-// The tile's 16-bit pixels back to RDRAM, each word by the thread of its first pixel: four pixels'
-// color and depth (two words each) and hidden bytes (a word each).
+// Writes the tile's 16-bit pixels back to RDRAM, each word by the thread that owns its first pixel.
+// For every four pixels that's two words of color and two of depth, plus one word of hidden bytes for
+// each.
 void storeWords(int lx, int row) {
 	colorOut[row + lx] = fbColor | fbHidden << 16 | (colorDirty ? 1u << 18 : 0u);
 	zOut[row + lx] = fbZ | fbZHidden << 16 | (HAS_ZBUF && zDirty ? 1u << 18 : 0u);
@@ -1278,20 +1267,20 @@ void storeWords(int lx, int row) {
 }
 
 void main() {
-	ivec2 tileXY = ivec2(gl_WorkGroupID.xy) + ivec2(u[2], u[3]);
+	ivec2 tileXY = ivec2(gl_WorkGroupID.xy) + ivec2(u(2), u(3));
 	int x = tileXY.x * 16 + int(gl_LocalInvocationID.x);
 	int y = tileXY.y * 16 + int(gl_LocalInvocationID.y);
 	if (HIRES) {
-		// Each tile as u[11] by u[11] workgroups, a 16 by 16 block of parts each.
-		gK = u[11];
+		// Each tile is split into u(11) by u(11) workgroups, each drawing a 16 by 16 block of parts.
+		gK = u(11);
 		ivec2 wg = ivec2(gl_WorkGroupID.xy);
-		tileXY = wg / gK + ivec2(u[2], u[3]);
+		tileXY = wg / gK + ivec2(u(2), u(3));
 		ivec2 hi = tileXY * 16 * gK + (wg % gK) * 16 + ivec2(gl_LocalInvocationID.xy);
 		x = hi.x / gK, y = hi.y / gK, gSi = hi.x % gK, gSj = hi.y % gK;
-		gHiIn = x < u[7] && y < u[14];
-		gHiAt = gHiIn ? hi.y * u[7] * gK + hi.x : 0;
+		gHiIn = x < u(7) && y < u(14);
+		gHiAt = gHiIn ? hi.y * u(7) * gK + hi.x : 0;
 	}
-	int bin = u[0] + (tileXY.y * TILES_ACROSS + tileXY.x) * 2;
+	int bin = u(0) + (tileXY.y * TILES_ACROSS + tileXY.x) * 2;
 	int first = data[bin], count = data[bin + 1];
 
 	uint key = 0u;
@@ -1299,14 +1288,15 @@ void main() {
 	if (count > 0) {
 		loadPixel(x, y);
 	}
-	// Sixteen primitives at a time: each thread works out one's span on its row for the others.
+	// Go through the primitives sixteen at a time. Each thread works out one primitive's span on its row
+	// and shares it with the others.
 	int lx = int(gl_LocalInvocationID.x), row = int(gl_LocalInvocationID.y) * 16;
 	for (int base = 0; base < count; base += 16) {
 		int n = min(16, count - base);
 		if (HAS_TRI) {
 			ivec4 span = ivec4(0);
 			if (lx < n) {
-				int p = data[u[1] + first + base + lx] * PRIM_SIZE;
+				int p = data[u(1) + first + base + lx] * PRIM_SIZE;
 				if (data[p + P_KIND] == KIND_TRIANGLE && y >= data[p + P_Y0] && y <= data[p + P_Y1]) {
 					span = rowSpan(p, y);
 				}
@@ -1315,15 +1305,15 @@ void main() {
 			barrier();
 		}
 		for (int j = 0; j < n; ++j) {
-			int index = data[u[1] + first + base + j];
+			int index = data[u(1) + first + base + j];
 			int p = index * PRIM_SIZE;
-			// Past the image's width a pixel is the next row's first, drawn there: a rectangle's at
-			// x + width on the row above comes before its own (rdp.c gpuCommand).
-			if (x >= u[7]) {
+			// A pixel past the image's width is really the first of the next row and gets drawn there. So
+			// a rectangle's pixel at x + width on the row above comes before its own (rdp.c gpuCommand).
+			if (x >= u(7)) {
 				continue;
 			}
 			if (data[p + P_WRAP] != 0) {
-				int wx = x + u[7], wy = y - 1;
+				int wx = x + u(7), wy = y - 1;
 				if (wx >= data[p + P_X0] && wx <= data[p + P_X1] && wy >= data[p + P_Y0] && wy <= data[p + P_Y1]) {
 					shaded = false;
 					drawPrim(p, wx, wy, ivec4(0));
@@ -1347,33 +1337,33 @@ void main() {
 			barrier();
 		}
 	}
-#if F_HIRES
-	if (count > 0 && gHiIn) {
-		storePixel();
-	}
-#else
-	if (u[10] == 0) {
-		if (count > 0) {
+	if (HIRES) {
+		if (count > 0 && gHiIn) {
 			storePixel();
 		}
-	} else if (count > 0) {
-		storeWords(lx, row);
+	} else {
+		if (u(10) == 0) {
+			if (count > 0) {
+				storePixel();
+			}
+		} else if (count > 0) {
+			storeWords(lx, row);
+		}
+		// Find the last pixel through the combiner, in drawing order, for the CPU's next lastCombined.
+		if (gl_LocalInvocationIndex == 0u) {
+			bestKey = 0u;
+		}
+		barrier();
+		atomicMax(bestKey, key);
+		barrier();
+		uint out0 = uint(u(5)) + (gl_WorkGroupID.y * uint(u(4)) + gl_WorkGroupID.x) * 3u;
+		if (gl_LocalInvocationIndex == 0u && bestKey == 0u) {
+			lastOut[out0] = 0u;
+		}
+		if (key != 0u && key == bestKey) {
+			lastOut[out0] = key;
+			lastOut[out0 + 1u] = uint(keyColor.r & 0x1FF) | uint(keyColor.g & 0x1FF) << 9 | uint(keyColor.b & 0x1FF) << 18;
+			lastOut[out0 + 2u] = uint(keyColor.a & 0x1FF);
+		}
 	}
-	// The last pixel through the combiner, in drawing order, for the CPU's next lastCombined.
-	if (gl_LocalInvocationIndex == 0u) {
-		bestKey = 0u;
-	}
-	barrier();
-	atomicMax(bestKey, key);
-	barrier();
-	uint out0 = uint(u[5]) + (gl_WorkGroupID.y * uint(u[4]) + gl_WorkGroupID.x) * 3u;
-	if (gl_LocalInvocationIndex == 0u && bestKey == 0u) {
-		lastOut[out0] = 0u;
-	}
-	if (key != 0u && key == bestKey) {
-		lastOut[out0] = key;
-		lastOut[out0 + 1u] = uint(keyColor.r & 0x1FF) | uint(keyColor.g & 0x1FF) << 9 | uint(keyColor.b & 0x1FF) << 18;
-		lastOut[out0 + 2u] = uint(keyColor.a & 0x1FF);
-	}
-#endif
 }

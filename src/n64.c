@@ -5,7 +5,7 @@
 #include "n64.h"
 #include "gles.h"
 #include "rdp.h"
-#include "vi_gpu_glsl.h"
+#include "vi.comp.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +59,7 @@ struct N64* n64Create(void) {
 static void viKeptFree(struct ViKept* kept);
 struct ViPool;
 static void viPoolStop(struct ViPool* p);
+static void viGpuFree(struct N64* n);
 
 void n64Destroy(struct N64* n) {
 	if (n) {
@@ -67,7 +68,10 @@ void n64Destroy(struct N64* n) {
 		jitFree(n);
 		rspJitFree(n);
 		rdpDestroy(n);
-		glesDestroy(n->viGles);
+		viGpuFree(n);
+		if (n->gpuDevice && n->glrHost.drop) {
+			n->glrHost.drop(n->glrHost.user, n->gpuDevice);
+		}
 		free(n->lastPicture);
 		viKeptFree(n->viKept);
 		viPoolStop(n->viPool);
@@ -219,7 +223,8 @@ static void start(struct N64* n) {
 	n->rdpThreads = rdpThreads ? atoi(rdpThreads) : 0;
 	glesCacheDir(setting(n, "N64_SHADER_CACHE"));
 	const char* rdpGpu = setting(n, "N64_RDP_GPU");
-	n->rdpGpu = rdpGpu && rdpGpu[0] == '1';
+	// "vk" runs it on a Vulkan device where the host makes one of its own.
+	n->rdpGpu = rdpGpu && (rdpGpu[0] == '1' || rdpGpu[0] == 'v');
 	if (n->rdpGpu && !n->rdpThreads) {
 		n->rdpThreads = 1;
 	}
@@ -235,7 +240,7 @@ static void start(struct N64* n) {
 		n->rdpGpu = false;
 	}
 	const char* viGpu = setting(n, "N64_VI_GPU");
-	n->viGpu = viGpu && viGpu[0] == '1' && !(rdpGl && rdpGl[0] == 'v');
+	n->viGpu = viGpu && (viGpu[0] == '1' || viGpu[0] == 'v');
 	const char* filters = setting(n, "N64_VI_FILTERS");
 	n->viFilters = filters ? filters[0] == '1' : n->accuracy != ACCURACY_HLE && !n->rdpGl;
 	rspJitFree(n);
@@ -671,95 +676,192 @@ static void viWait(struct N64* n, const struct ViSetup* s) {
 	}
 }
 
-// Starts the filters on the GPU: uploads the rows they read (y-1 to h, columns -3 to w+2) and their
-// hidden bits. False when the GPU can't start or the rows wrap around RDRAM. With scale, the GPU RDP's
-// high-resolution picture instead when it has the one shown, and its scale there (else 1).
-static bool viGpuStart(struct N64* n, const struct ViSetup* s, int* scale) {
-	uint32_t a0, bytes;
-	struct Gles* shared = viRange(s, &a0, &bytes) && n->viSharedProgram >= 0 ? rdpGpuShare(n, a0, bytes) : NULL;
-	if (shared && !n->viSharedProgram) {
-		static char source[1 << 16];
-		snprintf(source, sizeof(source), "#version 310 es\n#define VI_SHARED 1\n%s", strchr(viGpuSource, '\n') + 1);
+GfxDevice* n64GpuDevice(struct N64* n) {
+	if (!n->gpuDevice && !n->gpuDeviceFailed && n->glrHost.make) {
 		char error[512] = "";
-		int index = glesAddProgram(shared, source, error, sizeof(error));
-		if (index < 0) {
-			fprintf(stderr, "GPU VI beside the GPU RDP unavailable (%s)\n", error);
-		} else {
-			glesData(shared, 4, NULL, (size_t) 640 * 480 * 4 * rdpGpuScale(n) * rdpGpuScale(n));
+		n->gpuDevice = n->glrHost.make(n->glrHost.user, error, sizeof(error));
+		if (!n->gpuDevice) {
+			fprintf(stderr, "no GPU device for the GPU RDP or VI (%s)\n", error);
+			n->gpuDeviceFailed = true;
 		}
-		n->viSharedProgram = index < 0 ? -1 : index + 1;
 	}
-	if (scale) {
-		*scale = 1;
+	if (n->gpuDevice && n->glrHost.use) {
+		n->glrHost.use(n->glrHost.user, n->gpuDevice);
 	}
-	int const k = shared && scale ? rdpGpuScale(n) : 1;
-	int* const hiresProgram = k > 1 ? rdpGpuViProgram(n) : NULL;
-	if (hiresProgram && n->viSharedProgram > 0 && !*hiresProgram) {
-		static char source[1 << 16];
-		snprintf(source, sizeof(source), "#version 310 es\n#define VI_SHARED 1\n#define VI_HIRES 1\n%s", strchr(viGpuSource, '\n') + 1);
-		char error[512] = "";
-		int index = glesAddProgram(shared, source, error, sizeof(error));
-		if (index < 0) {
-			fprintf(stderr, "GPU VI at high resolution unavailable (%s)\n", error);
-		}
-		*hiresProgram = index < 0 ? -1 : index + 1;
+	return n->gpuDevice;
+}
+
+static void viGpuFree(struct N64* n) {
+	GfxDevice* d = n->gpuDevice;
+	if (!d) {
+		return;
 	}
-	// The GPU RDP's high-resolution picture when it has the one shown: as it is, at its scale.
-	int base, hx, hy;
-	if (hiresProgram && *hiresProgram > 0 && rdpGpuHires(n, s->origin, s->stride, s->wide, s->h, &base, &hx, &hy)) {
-		glesSelectProgram(shared, *hiresProgram - 1);
-		int u[8] = { base, s->stride * k, s->wide, s->w * k, s->h * k, hx, hy, s->gammaOn };
-		glesUniforms(shared, u, 8);
-		glesDispatch(shared, (unsigned) (s->w * k + 15) / 16, (unsigned) (s->h * k + 15) / 16);
-		n->pictureGles = shared, n->pictureBinding = 4, n->pictureRgba = true;
-		*scale = k;
-		return true;
+	n64GpuDevice(n);
+	if (n->viProgram) {
+		gfxDestroyProgram(d, n->viProgram);
 	}
-	// With the GPU RDP asked for, the VI runs in its context or on the CPU, never in one of its own.
-	if (n->rdpGpu && !(shared && n->viSharedProgram > 0)) {
-		return false;
+	if (n->viNoBuffer) {
+		gfxDestroyBuffer(d, n->viNoBuffer);
 	}
-	if (shared && n->viSharedProgram > 0) {
-		glesSelectProgram(shared, n->viSharedProgram - 1);
-		int u[8] = { (int) s->origin, (int) s->stride, s->wide, s->w, s->h, 0, -(int) RDRAM_SIZE,
-		             s->aa | s->dither << 1 | s->divot << 2 | s->gammaOn << 3 };
-		glesUniforms(shared, u, 8);
-		glesDispatch(shared, (unsigned) (s->w + 15) / 16, (unsigned) (s->h + 15) / 16);
-		n->pictureGles = shared, n->pictureBinding = 4, n->pictureRgba = true;
-		return true;
+	if (n->picture) {
+		gfxDestroyTexture(d, n->picture);
 	}
-	viWait(n, s);
-	if (!n->viGles) {
-		char error[512];
-		// In the frontend's context the picture goes to a texture there: RGBA bytes.
-		static char source[1 << 16];
-		snprintf(source, sizeof(source), "#version 310 es\n#define VI_RGBA 1\n%s", strchr(viGpuSource, '\n') + 1);
-		n->viGles = glesCreate(glesInFrontend() ? source : viGpuSource, error, sizeof(error));
-		if (!n->viGles) {
-			fprintf(stderr, "GPU VI unavailable (%s), using the CPU\n", error);
+	if (n->pictureReadback) {
+		gfxDestroyReadback(d, n->pictureReadback);
+	}
+	n->viProgram = NULL, n->viNoBuffer = NULL, n->picture = NULL, n->pictureReadback = NULL;
+	n->pictureCapacityWidth = n->pictureCapacityHeight = 0, n->pictureReadbackSize = 0;
+}
+
+void n64GpuRelease(struct N64* n) {
+	rdpGpuRelease(n);
+	viGpuFree(n);
+	if (n->gpuDevice && n->glrHost.drop) {
+		n->glrHost.drop(n->glrHost.user, n->gpuDevice);
+	}
+	n->gpuDevice = NULL, n->gpuDeviceFailed = false;
+}
+
+// Makes sure the VI's program exists on the device and its picture texture is at least width by
+// height. Returns false when they can't be made.
+static bool viGpuReady(struct N64* n, GfxDevice* d, int width, int height) {
+	if (!n->viProgram) {
+		enum GfxBindingType const s = GFX_BIND_STORAGE;
+		n->viProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(vi_comp),
+		                                                              .bindings = { s, s, GFX_BIND_STORAGE_TEXTURE, [6] = s },
+		                                                              .constantBytes = 32, .specs = 2, .name = "armN64's GPU VI" });
+		n->viNoBuffer = n->viProgram ? gfxCreateBuffer(d, &(struct GfxBufferInfo) { 16, GFX_BUFFER_STORAGE, GFX_MEMORY_GPU }) : NULL;
+		if (!n->viNoBuffer) {
+			fprintf(stderr, "GPU VI unavailable (%s), using the CPU\n", gfxError(d));
 			n->viGpu = false;
 			return false;
 		}
-		fprintf(stderr, "GPU VI on %s\n", glesRenderer(n->viGles));
-		glesData(n->viGles, 2, NULL, 640 * 480 * 4);
+		fprintf(stderr, "GPU VI on %s\n", gfxCaps(d)->renderer);
 	}
-	if (!viRange(s, &a0, &bytes)) {
-		return false;
+	if (width > n->pictureCapacityWidth || height > n->pictureCapacityHeight) {
+		if (n->picture) {
+			gfxDestroyTexture(d, n->picture);
+		}
+		int const w = width > n->pictureCapacityWidth ? width : n->pictureCapacityWidth;
+		int const h = height > n->pictureCapacityHeight ? height : n->pictureCapacityHeight;
+		n->picture = gfxCreateTexture(d, &(struct GfxTextureInfo) { w, h, GFX_FORMAT_RGBA8, GFX_TEXTURE_STORAGE | GFX_TEXTURE_SAMPLED, 1 });
+		n->pictureCapacityWidth = n->picture ? w : 0, n->pictureCapacityHeight = n->picture ? h : 0;
+		if (!n->picture) {
+			return false;
+		}
 	}
-	uint32_t begin = a0 & ~3u, end = (a0 + bytes + 3) & ~3u;
-	glesData(n->viGles, 0, &n->rdram[begin], end - begin);
-	uint32_t hiddenBegin = (a0 >> 1) & ~3u, hiddenEnd = (((a0 + bytes) >> 1) + 3) & ~3u;
-	glesData(n->viGles, 1, s->wide ? NULL : &n->hidden[hiddenBegin], s->wide ? 0 : hiddenEnd - hiddenBegin);
-	int u[8] = { (int) s->origin, (int) s->stride, s->wide, s->w, s->h, (int) begin, (int) hiddenBegin,
-	             s->aa | s->dither << 1 | s->divot << 2 | s->gammaOn << 3 };
-	glesUniforms(n->viGles, u, 8);
-	glesDispatch(n->viGles, (unsigned) (s->w + 15) / 16, (unsigned) (s->h + 15) / 16);
-	n->pictureGles = n->viGles, n->pictureBinding = 2, n->pictureRgba = glesInFrontend();
+	n->pictureWidth = width, n->pictureHeight = height;
 	return true;
 }
 
-unsigned n64PictureBuffer(struct N64* n) {
-	return n->pictureGles && n->pictureRgba ? glesBuffer(n->pictureGles, n->pictureBinding) : 0;
+// Runs the VI's program over the picture (width by height) with parameters u. SHARED reads the GPU
+// RDP's buffers (frame is the RDRAM buffer, and hidden is the same one). HIRES reads its
+// high-resolution images (hi).
+static void viDispatch(struct N64* n, GfxDevice* d, bool shared, bool hires, GfxRef frame, size_t frameSize, GfxRef hidden, size_t hiddenSize,
+                       GfxBuffer* hi, size_t hiSize, const int* u, int width, int height) {
+	struct GfxState s = { 0 };
+	s.specs[0] = shared, s.specs[1] = hires;
+	gfxUse(d, n->viProgram, &s);
+	gfxBindBuffer(d, 0, frame, frameSize);
+	gfxBindBuffer(d, 1, hidden, hiddenSize);
+	gfxBindBuffer(d, 6, (GfxRef) { hi ? hi : n->viNoBuffer, 0 }, hi ? hiSize : 16);
+	gfxBindStorageTexture(d, 2, n->picture);
+	gfxConstants(d, u, 32);
+	gfxDispatch(d, (width + 15) / 16, (height + 15) / 16, 1);
+}
+
+// Starts the filters on the GPU. It uploads the rows they read (y-1 to h, columns -3 to w+2) and their
+// hidden bits, or with the GPU RDP reads them from its copy of RDRAM. Returns false when the GPU can't
+// start or the rows wrap around RDRAM. With scale, it uses the GPU RDP's high-resolution picture
+// instead when that has the one shown, and sets scale to its scale there (1 otherwise).
+static bool viGpuStart(struct N64* n, const struct ViSetup* s, int* scale) {
+	if (scale) {
+		*scale = 1;
+	}
+	// The GPU renderer has its own picture.
+	if (n->glr) {
+		return false;
+	}
+	uint32_t a0, bytes;
+	struct RdpGpuShared shared;
+	bool const sharing = viRange(s, &a0, &bytes) && rdpGpuShare(n, a0, bytes, &shared);
+	// When the GPU RDP is asked for, the VI runs on its buffers or on the CPU, never on buffers of its
+	// own.
+	if (n->rdpGpu && !sharing) {
+		return false;
+	}
+	GfxDevice* d = sharing ? shared.device : n64GpuDevice(n);
+	if (!d) {
+		return false;
+	}
+	int const k = sharing && scale ? rdpGpuScale(n) : 1;
+	GfxRef const rdram = sharing ? (GfxRef) { shared.rdram, 0 } : (GfxRef) { 0 };
+	// The GPU RDP's high-resolution picture when it has the one shown: as it is, at its scale.
+	int base, hx, hy;
+	if (k > 1 && shared.hi && rdpGpuHires(n, s->origin, s->stride, s->wide, s->h, &base, &hx, &hy)) {
+		if (!viGpuReady(n, d, s->w * k, s->h * k)) {
+			return false;
+		}
+		int u[8] = { base, s->stride * k, s->wide, s->w * k, s->h * k, hx, hy, s->gammaOn };
+		viDispatch(n, d, true, true, rdram, shared.rdramSize, rdram, shared.rdramSize, shared.hi, shared.hiSize, u, s->w * k, s->h * k);
+		*scale = k;
+		return true;
+	}
+	if (sharing) {
+		if (!viGpuReady(n, d, s->w, s->h)) {
+			return false;
+		}
+		int u[8] = { (int) s->origin, (int) s->stride, s->wide, s->w, s->h, 0, -(int) RDRAM_SIZE,
+		             s->aa | s->dither << 1 | s->divot << 2 | s->gammaOn << 3 };
+		viDispatch(n, d, true, false, rdram, shared.rdramSize, rdram, shared.rdramSize, NULL, 0, u, s->w, s->h);
+		return true;
+	}
+	viWait(n, s);
+	if (!viRange(s, &a0, &bytes) || !viGpuReady(n, d, s->w, s->h)) {
+		return false;
+	}
+	// Stream the rows it reads, plus their hidden bits for 16-bit pixels.
+	uint32_t const begin = a0 & ~3u, end = (a0 + bytes + 3) & ~3u;
+	uint32_t const hiddenBegin = (a0 >> 1) & ~3u, hiddenEnd = (((a0 + bytes) >> 1) + 3) & ~3u;
+	size_t const hiddenSize = s->wide ? 16 : hiddenEnd - hiddenBegin;
+	GfxRef frame, hidden;
+	void* frameAt = gfxStream(d, end - begin, 16, &frame);
+	void* hiddenAt = frameAt ? gfxStream(d, hiddenSize, 16, &hidden) : NULL;
+	if (!hiddenAt) {
+		return false;
+	}
+	memcpy(frameAt, &n->rdram[begin], end - begin);
+	if (!s->wide) {
+		memcpy(hiddenAt, &n->hidden[hiddenBegin], hiddenSize);
+	}
+	int u[8] = { (int) s->origin, (int) s->stride, s->wide, s->w, s->h, (int) begin, (int) hiddenBegin,
+	             s->aa | s->dither << 1 | s->divot << 2 | s->gammaOn << 3 };
+	viDispatch(n, d, false, false, frame, end - begin, hidden, hiddenSize, NULL, 0, u, s->w, s->h);
+	return true;
+}
+
+struct GfxTexture* n64PictureTexture(struct N64* n) {
+	return n->picture;
+}
+
+const uint32_t* n64PictureRead(struct N64* n, int width, int height) {
+	GfxDevice* d = n->picture ? n64GpuDevice(n) : NULL;
+	size_t const size = (size_t) width * (size_t) height * 4;
+	if (!d || width > n->pictureCapacityWidth || height > n->pictureCapacityHeight) {
+		return NULL;
+	}
+	if (size > n->pictureReadbackSize) {
+		if (n->pictureReadback) {
+			gfxDestroyReadback(d, n->pictureReadback);
+		}
+		n->pictureReadback = gfxCreateReadback(d, size);
+		n->pictureReadbackSize = n->pictureReadback ? size : 0;
+	}
+	if (!n->pictureReadback) {
+		return NULL;
+	}
+	gfxReadTexture(d, n->pictureReadback, n->picture, 0, 0, width, height);
+	return gfxReadbackWait(d, n->pictureReadback);
 }
 
 // With the GPU renderer, gets the VI's picture straight from the GPU when the GPU drew it last. It has
@@ -838,7 +940,7 @@ bool n64PictureStart(struct N64* n, int* width, int* height) {
 		return true;
 	}
 	// A skipped frame: the GPU still has the picture before it.
-	if (n->skip.on && frameSkipped(n, s.origin) && n->viGles) {
+	if (n->skip.on && frameSkipped(n, s.origin) && n->picture) {
 		*width = n->lastWidth;
 		*height = n->lastHeight;
 		return true;
@@ -1057,13 +1159,12 @@ static int viPicture(struct N64* n, uint32_t* out, int* width, int* height) {
 	*width = w;
 	*height = h;
 	if (n->viGpu && viGpuStart(n, &s, NULL)) {
-		const uint32_t* picture = glesMap(n->pictureGles, n->pictureBinding, 0, (size_t) w * h * 4);
+		const uint32_t* picture = n64PictureRead(n, w, h);
 		if (picture) {
 			for (int i = 0; i < w * h; ++i) {
 				uint32_t p = picture[i];
-				out[i] = n->pictureRgba ? (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16 & 0xFF) : p;
+				out[i] = (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16 & 0xFF);
 			}
-			glesUnmap(n->pictureGles, n->pictureBinding);
 			return w * h;
 		}
 	}

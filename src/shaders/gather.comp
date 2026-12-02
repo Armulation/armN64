@@ -1,0 +1,22 @@
+#version 450
+// Copyright (c) 2026 Magnominus
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE.
+// Serves the GPU RDP's loads of bytes it drew itself (rdp.c gpuLoadDrawn). Replaces each of the u(1)
+// addresses at u(0) on in the patch buffer with the RDRAM byte at that address, as earlier drawing left it.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Rdram { uint rdram[]; };
+layout(std430, set = 0, binding = 5) buffer Patch { uint gathered[]; };
+// Packed as ivec4s because GL's uniform block for push constants puts int array elements 16 bytes apart.
+layout(push_constant) uniform Push {
+	ivec4 words[1];
+};
+int u(int i) { return words[i >> 2][i & 3]; }
+
+void main() {
+	int i = int(gl_GlobalInvocationID.x);
+	if (i < u(1)) {
+		uint a = gathered[u(0) + i];
+		gathered[u(0) + i] = (rdram[a >> 2] >> ((a & 3u) * 8u)) & 255u;
+	}
+}

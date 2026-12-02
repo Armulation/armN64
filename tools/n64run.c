@@ -6,7 +6,6 @@
 #define _GNU_SOURCE
 #include "n64.h"
 #include "rdp.h"
-#include "gles.h"
 #include "gfx-host.h"
 
 #include <stdio.h>
@@ -114,11 +113,10 @@ static uint8_t* readFile(const char* path, size_t* size) {
 // N64HISHOT=path: the GPU's picture at its scale, from n64PictureStart (N64_GPU_SCALE).
 static void writeGpuPicture(struct N64* n, const char* path) {
 	int w, h;
-	unsigned buffer;
-	if (!n64PictureStart(n, &w, &h) || !(buffer = n64PictureBuffer(n)) || !w || !h) {
+	if (!n64PictureStart(n, &w, &h) || !n64PictureTexture(n) || !w || !h) {
 		return;
 	}
-	const uint32_t* px = glesMap(n->pictureGles, n->pictureBinding, 0, (size_t) w * h * 4);
+	const uint32_t* px = n64PictureRead(n, w, h);
 	FILE* out = px ? fopen(path, "wb") : NULL;
 	if (out) {
 		fprintf(out, "P6\n%d %d\n255\n", w, h);
@@ -127,9 +125,6 @@ static void writeGpuPicture(struct N64* n, const char* path) {
 			fwrite(c, 1, 3, out);
 		}
 		fclose(out);
-	}
-	if (px) {
-		glesUnmap(n->pictureGles, n->pictureBinding);
 	}
 }
 
@@ -212,12 +207,16 @@ int main(int argc, char** argv) {
 	size_t size;
 	uint8_t* data = readFile(argv[1], &size);
 	struct N64* n = n64Create();
-	// The device for the GPU renderer (N64_RDP_GL). It's gfx on n64run's own EGL context with no window
-	// or, with N64_RDP_GL=vk, on n64run's own Vulkan device. N64RUN_VALIDATION=1 turns on the validation
-	// layer and counts its errors. N64RUN_SHADER_CACHE=dir keeps programs and pipelines there.
+	// The device for the GPU renderer, the GPU RDP and the GPU VI (N64_RDP_GL, N64_RDP_GPU, N64_VI_GPU).
+	// It's gfx on n64run's own EGL context with no window or, with "vk" for any of them, on n64run's own
+	// Vulkan device. N64RUN_VALIDATION=1 turns on the validation layer and counts its errors.
+	// N64RUN_SHADER_CACHE=dir keeps programs and pipelines there.
 	const char* rdpGl = getenv("N64_RDP_GL");
+	const char* rdpGpu = getenv("N64_RDP_GPU");
+	const char* viGpu = getenv("N64_VI_GPU");
+	bool const vulkan = (rdpGl && rdpGl[0] == 'v') || (rdpGpu && rdpGpu[0] == 'v') || (viGpu && viGpu[0] == 'v');
 	static struct GfxOwnHost host;
-	host = (struct GfxOwnHost) { .vulkan = rdpGl && rdpGl[0] == 'v', .application = "n64run", .cacheDirectory = getenv("N64RUN_SHADER_CACHE"),
+	host = (struct GfxOwnHost) { .vulkan = vulkan, .application = "n64run", .cacheDirectory = getenv("N64RUN_SHADER_CACHE"),
 		                         .validation = getenv("N64RUN_VALIDATION") && strcmp(getenv("N64RUN_VALIDATION"), "0") };
 	if (n) {
 		n->glrHost = gfxOwnHost(&host);

@@ -1096,7 +1096,7 @@ static void frontendShow(unsigned width, unsigned height) {
 
 // The VI's picture into the frontend's framebuffer, upside down for GL: from the GL buffer the GPU
 // made it in, else from picture.
-static void present(int width, int height, unsigned buffer) {
+static void present(int width, int height) {
 	int const k = n64PictureScale(machine);
 	struct Crop const c = overscan(width, height, k);
 	int const w = width - c.left - c.right, h = height - c.top - c.bottom;
@@ -1136,23 +1136,42 @@ static void present(int width, int height, unsigned buffer) {
 		presentWidth = width > presentWidth ? width : presentWidth, presentHeight = height > presentHeight ? height : presentHeight;
 		gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, presentWidth, presentHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 	}
-	if (buffer) {
-		gl.MemoryBarrier(GL_PIXEL_BUFFER_BARRIER_BIT);
-		gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
-		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-	} else {
-		for (int i = 0; i < width * height; ++i) {
-			uint32_t p = picture[i];
-			presentRgba[i] = (p >> 16 & 0xFF) | (p & 0xFF00) | (p & 0xFF) << 16 | 0xFF000000u;
-		}
-		gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, presentRgba);
+	for (int i = 0; i < width * height; ++i) {
+		uint32_t p = picture[i];
+		presentRgba[i] = (p >> 16 & 0xFF) | (p & 0xFF00) | (p & 0xFF) << 16 | 0xFF000000u;
 	}
+	gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, presentRgba);
 	gl.BindFramebuffer(GL_READ_FRAMEBUFFER, presentFramebuffer);
 	gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
 	gl.BlitFramebuffer(c.left, c.top, c.left + w, c.top + h, 0, flip ? h * up : 0, w * up, flip ? 0 : h * up, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 	glrForget(machine);
 	frontendShow((unsigned) (w * up), (unsigned) (h * up));
+}
+
+// Copies the GPU VI's picture (width by height at n64PictureScale, from its texture's top left) into the
+// frontend's framebuffer (upside down for GL) or image, cropped the way present crops, without the CPU.
+static void presentPicture(GfxTexture* picture, int width, int height) {
+	int const k = n64PictureScale(machine);
+	struct Crop const c = overscan(width, height, k);
+	int const w = width - c.left - c.right, h = height - c.top - c.bottom;
+	setGeometry(w, h);
+	if (vulkanContext) {
+		showVulkan(picture, (const int[4]) { c.left, c.top, w, h }, w, h);
+		return;
+	}
+	bool flip;
+	unsigned const target = frontendFramebuffer(w, h, &flip);
+	if (vkFrontend && !target) {
+		videoRefresh(NULL, (unsigned) w, (unsigned) h, 0);
+		return;
+	}
+	gl.Disable(GL_SCISSOR_TEST);
+	gl.BindFramebuffer(GL_READ_FRAMEBUFFER, pictureFramebuffer);
+	gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gfxGlTexture(picture), 0);
+	gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
+	gl.BlitFramebuffer(c.left, c.top, c.left + w, c.top + h, 0, flip ? h : 0, w, flip ? 0 : h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	gfxGlForget(n64GpuDevice(machine));
+	frontendShow((unsigned) w, (unsigned) h);
 }
 
 // Copies the GPU renderer's picture from its texture into the frontend's framebuffer (upside down for
@@ -1802,7 +1821,7 @@ static void showPicture(int width, int height, bool shared) {
 		setGeometry(w, h);
 		videoRefresh(picture + (size_t) c.top * width + c.left, (unsigned) w, (unsigned) h, (size_t) width * 4);
 	} else if (hwReady) {
-		present(width, height, 0);
+		present(width, height);
 	}
 }
 
@@ -2038,9 +2057,8 @@ void retro_run(void) {
 	cheatsApply(machine, &cheats);
 	n64RunField(machine);
 	int width = 0, height = 0;
-	// The GPU RDP's picture goes from its buffer to the frontend's framebuffer without the CPU, and so
-	// does the GL renderer's.
-	unsigned buffer = 0;
+	// The GPU RDP's picture goes from the VI's texture to the frontend's framebuffer without passing through
+	// the CPU. So does the GL renderer's.
 	struct GfxTexture* gpuPicture = NULL;
 	int x = 0, y = 0;
 	if (machine->glr && n64PictureSkipped(machine)) {
@@ -2048,8 +2066,8 @@ void retro_run(void) {
 	} else if (shared && hwReady && n64GlPicture(machine, &gpuPicture, &x, &y, &width, &height) && width && height) {
 		width *= machine->glrScale, height *= machine->glrScale;
 		presentGl(gpuPicture, x, y, width, height);
-	} else if (shared && hwReady && n64PictureStart(machine, &width, &height) && width && height && (buffer = n64PictureBuffer(machine))) {
-		present(width, height, buffer);
+	} else if (shared && hwReady && n64PictureStart(machine, &width, &height) && width && height && (gpuPicture = n64PictureTexture(machine))) {
+		presentPicture(gpuPicture, width, height);
 	} else if (n64Picture(machine, picture, &width, &height) && width && height) {
 		showPicture(width, height, shared);
 	} else {

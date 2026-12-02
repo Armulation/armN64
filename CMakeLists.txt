@@ -40,18 +40,7 @@ add_library(n64 STATIC src/n64.c src/blocks.c ${JIT_SOURCES} src/cpu.c src/fpu.c
 set_source_files_properties(src/audio_hle/alist.c src/audio_hle/alist_audio.c src/audio_hle/alist_naudio.c src/audio_hle/alist_nead.c
 	src/audio_hle/audio.c src/audio_hle/memory.c src/audio_hle/mp3.c src/audio_hle/musyx.c src/audio_hle/re2.c src/audio_hle/hvqm.c src/audio_hle/audio_hle.c
 	PROPERTIES COMPILE_OPTIONS -fno-strict-aliasing)
-# The GPU shaders (RDP and VI), as C strings.
-foreach(GLSL rdp_gpu vi_gpu)
-	set(GLSL_FILE ${CMAKE_SOURCE_DIR}/src/${GLSL}.glsl)
-	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GLSL_FILE})
-	file(READ ${GLSL_FILE} SHADER)
-	string(REPLACE "\\" "\\\\" SHADER "${SHADER}")
-	string(REPLACE "\"" "\\\"" SHADER "${SHADER}")
-	string(REPLACE "\n" "\\n\"\n\"" SHADER "${SHADER}")
-	string(REGEX REPLACE "_gpu$" "GpuSource" NAME ${GLSL})
-	file(WRITE ${CMAKE_BINARY_DIR}/generated/${GLSL}_glsl.h "static const char ${NAME}[] =\n\"${SHADER}\";\n")
-endforeach()
-target_include_directories(n64 PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/generated)
+target_include_directories(n64 PUBLIC src)
 find_package(Threads REQUIRED)
 # What the core shares with Armulators, copied into shared/ (tools/check-shared.sh compares): the
 # code generators, the libretro core's helpers and the Pak manager's font.
@@ -68,6 +57,8 @@ enable_language(CXX)
 include(armulators/cmake/gfx.cmake)
 armulators_gfx()
 armulators_spirv(n64 src/shaders/draw.vert src/shaders/draw.frag src/shaders/blit.vert src/shaders/blit.frag src/shaders/depth.frag)
+# Compute shaders for the GPU RDP (rdp.c) and the GPU VI (n64.c).
+armulators_spirv(n64 src/shaders/rdp.comp src/shaders/vi.comp src/shaders/gather.comp src/shaders/apply.comp src/shaders/hifill.comp)
 # More draw.frag variants: one that writes the primitive's depth (DEPTH), one that reads the image where
 # it draws (FETCH), and one that does both.
 armulators_spirv(n64 src/shaders/draw.frag DEFINES DEPTH PREFIX depth_)

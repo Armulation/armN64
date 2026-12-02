@@ -6,7 +6,6 @@
  * Spans, coverage, attribute stepping, texture sampling and dithering follow paraLLEl-RDP
  * (Copyright (c) 2020 Themaister), under the MIT license: see LICENSES/paraLLEl-RDP.txt. */
 #include "n64.h"
-#include "gles.h"
 #include "rdp.h"
 #include "rdp_timing.h"
 
@@ -2691,7 +2690,7 @@ static void submit(struct N64* n, struct RDP* r, const uint64_t* w, int op, int 
 
 // ---- Drawing on the GPU
 //
-// With N64_RDP_GPU, a compute shader (rdp_gpu.glsl) draws the primitives. The main thread runs the
+// With N64_RDP_GPU, a compute shader (shaders/rdp.comp, through gfx on the host's device) draws the primitives. The main thread runs the
 // other commands itself (texture loads included, into TMEM snapshots) and records each primitive
 // with the state it draws with; triangles come with their spans and each row's starting attributes.
 // A batch goes to the GPU at a full sync, before the color or depth image changes, or when
@@ -2699,7 +2698,10 @@ static void submit(struct N64* n, struct RDP* r, const uint64_t* w, int op, int 
 // are flagged like the renderer threads' (rdpWait brings them back). Primitives that need the pixel
 // drawn before them are drawn here after everything before them is back.
 
-#include "rdp_gpu_glsl.h"
+#include "gather.comp.h"
+#include "apply.comp.h"
+#include "hifill.comp.h"
+#include "rdp.comp.h"
 
 enum {
 	GPU_PRIM_SIZE = 26, GPU_TRI_SIZE = 35, GPU_TILE_FIELDS = 15, GPU_STATE_SIZE = 19 + 8 * GPU_TILE_FIELDS + 4,
@@ -2710,7 +2712,7 @@ enum {
 	GPU_PATCHES_MAX = 1 << 20,
 	GPU_KIND_TRIANGLE = 0, GPU_KIND_TEXRECT = 1, GPU_KIND_FILL = 2, GPU_KIND_RECT = 3,
 	GPU_PAGE_BATCH = 1, GPU_PAGE_OWNED = 2, GPU_PAGE_MARKED = 4,
-	GPU_VARIANTS = 256, GPU_RANGES = 256,
+	GPU_RANGES = 256,
 	// High-resolution images (N64_GPU_SCALE), colour or depth (a depth image is cleared as a colour
 	// one), each up to 640 by 480 pixels at the scale.
 	GPU_HI_IMAGES = 6, GPU_HI_ROWS = 480,
@@ -2725,19 +2727,25 @@ struct GpuHi {
 	uint64_t used;
 };
 
-// What a batch's primitives use, for the shader variant that leaves out the rest (rdp_gpu.glsl's
-// F_* defines, in this order; the color image's pixel size above them).
+// Features a batch's primitives use, so the shader variant can leave out the rest. They follow rdp.comp's
+// FEATURES in this order. The bits above them hold the color image's pixel size, then the high-resolution
+// pass.
 enum {
 	F_TRI = 1 << 0, F_TEXRECT = 1 << 1, F_FILL = 1 << 2, F_RECT = 1 << 3, F_SHADE = 1 << 4, F_ZTRI = 1 << 5, F_TEX = 1 << 6,
 	F_LOD = 1 << 7, F_PERSP = 1 << 8, F_TWO = 1 << 9, F_COPY = 1 << 10, F_BILERP = 1 << 11, F_CONV = 1 << 12, F_ZBUF = 1 << 13,
 	F_TLUT = 1 << 14, F_T4 = 1 << 15, F_T8 = 1 << 16, F_T16 = 1 << 17, F_YUV = 1 << 18, F_T32 = 1 << 19, F_FLAGS = 20,
 };
-static const char* const featureNames[F_FLAGS] = { "F_TRI", "F_TEXRECT", "F_FILL", "F_RECT", "F_SHADE", "F_ZTRI", "F_TEX", "F_LOD",
-	                                                   "F_PERSP", "F_TWO", "F_COPY", "F_BILERP", "F_CONV", "F_ZBUF", "F_TLUT",
-	                                                   "F_T4", "F_T8", "F_T16", "F_YUV", "F_T32" };
 
 struct Gpu {
-	struct Gles* gl;
+	// The device (the host's, from n64GpuDevice), the programs and the buffers. The buffers are RDRAM
+	// followed by its hidden bits (binding 0), the last pixels through the combiner (3), the patches (5),
+	// the high-resolution images (6), and a placeholder for a binding a program doesn't use. A readback
+	// copies the ranges one after another into readScratch, then into readback.
+	GfxDevice* d;
+	GfxProgram *drawProgram, *gatherProgram, *applyProgram, *hiFillProgram;
+	GfxBuffer *rdramBuffer, *lastBuffer, *patchBuffer, *hiBuffer, *noBuffer, *readScratch;
+	size_t hiBufferSize, readScratchSize, readbackSize;
+	GfxReadback* readback;
 	int32_t prims[GPU_PRIMS_MAX * GPU_PRIM_SIZE];
 	int primCount;
 	int entries;
@@ -2772,85 +2780,22 @@ struct Gpu {
 	// of them go ahead.
 	uint32_t overFrom[GPU_RANGES], overTo[GPU_RANGES];
 	int overCount;
-	// The batch's features, and the shader variants built so far (program 0 draws everything).
+	// The batch's features.
 	int features;
-	int variantKey[GPU_VARIANTS], variantProgram[GPU_VARIANTS], variantCount;
 	// Loads of what the GPU drew: each such TMEM byte's value is gathered on the GPU into the patch
 	// buffer when loaded (patch[d] its index, else -1), and put into the batch's TMEM copies (apply:
 	// snapshot byte, index) before it draws. The CPU's TMEM has them after a full sync.
 	uint32_t source[0x1000];
 	int32_t patch[0x1000];
-	int patched, gatherProgram, applyProgram;
+	int patched;
 	uint32_t patchUsed;
 	uint32_t* apply;
 	size_t applyCount, applyCap;
-	// N64_GPU_SCALE: the scale (1 for none), the images, and the program that fills one's rows.
-	int hiScale, hiFillProgram;
-	// The VI's program for its picture (n64.c: index + 1, -1 when it doesn't build).
-	int viProgram;
+	// The N64_GPU_SCALE scale (1 for none) and its high-resolution images.
+	int hiScale;
 	struct GpuHi hi[GPU_HI_IMAGES];
 	uint64_t hiUses;
 };
-
-// Rows u[3] to u[4] of a high-resolution image filled from RDRAM: u[0] its first index, u[1] the
-// image's address, u[2] its width, u[5] its pixel size (1 to 3), u[6] the scale.
-static const char hiFillSource[] =
-	"#version 310 es\n"
-	"layout(local_size_x = 16, local_size_y = 16) in;\n"
-	"layout(std430, binding = 0) readonly buffer Rdram { uint rdram[]; };\n"
-	"layout(std430, binding = 6) buffer HiImages { uint hiImage[]; };\n"
-	"uniform int u[8];\n"
-	"uint rbyte(uint a) { return (rdram[a >> 2] >> ((a & 3u) * 8u)) & 255u; }\n"
-	"void main() {\n"
-	"	int k = u[6], hx = int(gl_GlobalInvocationID.x), hy = int(gl_GlobalInvocationID.y) + u[3] * k;\n"
-	"	int x = hx / k, y = hy / k;\n"
-	"	if (x >= u[2] || y >= u[4]) {\n"
-	"		return;\n"
-	"	}\n"
-	"	uint i = uint(y * u[2] + x), a = uint(u[1]), v;\n"
-	"	const uint mask = 0x7FFFFFu;\n"
-	"	if (u[5] == 1) {\n"
-	"		v = rbyte((a + i) & mask);\n"
-	"	} else if (u[5] == 3) {\n"
-	"		uint b = (a + i * 4u) & (mask & ~3u);\n"
-	"		v = rbyte(b) << 24 | rbyte(b + 1u) << 16 | rbyte(b + 2u) << 8 | rbyte(b + 3u);\n"
-	"	} else {\n"
-	"		uint b = (a + i * 2u) & (mask & ~1u);\n"
-	"		v = rbyte(b) << 8 | rbyte(b + 1u) | (rbyte(mask + 1u + (b >> 1)) & 3u) << 16;\n"
-	"	}\n"
-	"	int at = u[0] + hy * u[2] * k + hx;\n"
-	"	hiImage[at] = v;\n"
-	"}\n";
-
-static const char gatherSource[] =
-	"#version 310 es\n"
-	"layout(local_size_x = 64) in;\n"
-	"layout(std430, binding = 0) readonly buffer Rdram { uint rdram[]; };\n"
-	"layout(std430, binding = 5) buffer Patch { uint gathered[]; };\n"
-	"uniform int u[2];\n"
-	"void main() {\n"
-	"	int i = int(gl_GlobalInvocationID.x);\n"
-	"	if (i < u[1]) {\n"
-	"		uint a = gathered[u[0] + i];\n"
-	"		gathered[u[0] + i] = (rdram[a >> 2] >> ((a & 3u) * 8u)) & 255u;\n"
-	"	}\n"
-	"}\n";
-
-static const char applySource[] =
-	"#version 310 es\n"
-	"layout(local_size_x = 64) in;\n"
-	"layout(std430, binding = 1) buffer Tmem { uint tmem[]; };\n"
-	"layout(std430, binding = 2) readonly buffer Data { uint data[]; };\n"
-	"layout(std430, binding = 5) readonly buffer Patch { uint gathered[]; };\n"
-	"uniform int u[2];\n"
-	"void main() {\n"
-	"	int i = int(gl_GlobalInvocationID.x);\n"
-	"	if (i < u[1]) {\n"
-	"		uint at = data[u[0] + i * 2], s = (at & 3u) * 8u;\n"
-	"		atomicAnd(tmem[at >> 2], ~(255u << s));\n"
-	"		atomicOr(tmem[at >> 2], gathered[data[u[0] + i * 2 + 1]] << s);\n"
-	"	}\n"
-	"}\n";
 
 static void* grow(void* p, size_t* cap, size_t need, size_t size) {
 	if (need <= *cap) {
@@ -2868,30 +2813,98 @@ static void* grow(void* p, size_t* cap, size_t need, size_t size) {
 	return q;
 }
 
-static struct Gpu* gpuCreate(void) {
-	struct Gpu* g = calloc(1, sizeof(*g));
+static GfxBuffer* storage(GfxDevice* d, size_t size) {
+	return gfxCreateBuffer(d, &(struct GfxBufferInfo) { size, GFX_BUFFER_STORAGE, GFX_MEMORY_GPU });
+}
+
+static void gpuDestroy(struct Gpu* g);
+
+static struct Gpu* gpuCreate(struct N64* n) {
+	GfxDevice* d = n64GpuDevice(n);
+	struct Gpu* g = d ? calloc(1, sizeof(*g)) : NULL;
 	if (!g) {
+		fprintf(stderr, "GPU RDP unavailable (no GPU device), drawing on the CPU\n");
 		return NULL;
 	}
-	char error[2048] = "";
-	g->gl = glesCreate(rdpGpuSource, error, sizeof(error));
-	if (!g->gl) {
-		fprintf(stderr, "GPU RDP unavailable (%s), drawing on the CPU\n", error);
-		free(g);
+	g->d = d;
+	enum GfxBindingType const s = GFX_BIND_STORAGE;
+	g->drawProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(rdp_comp), .bindings = { s, s, s, s, [6] = s },
+	                                                                .constantBytes = 64, .specs = 3, .name = "armN64's GPU RDP" });
+	g->gatherProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(gather_comp), .bindings = { s, [5] = s },
+	                                                                  .constantBytes = 16, .name = "armN64's GPU RDP gather" });
+	g->applyProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(apply_comp), .bindings = { [1] = s, s, [5] = s },
+	                                                                 .constantBytes = 16, .name = "armN64's GPU RDP apply" });
+	g->rdramBuffer = storage(d, RDRAM_SIZE + RDRAM_SIZE / 2);
+	g->lastBuffer = storage(d, GPU_LAST_SIZE * 4);
+	g->patchBuffer = storage(d, GPU_PATCHES_MAX * 4);
+	g->noBuffer = storage(d, 16);
+	if (!g->drawProgram || !g->rdramBuffer || !g->lastBuffer || !g->patchBuffer || !g->noBuffer) {
+		fprintf(stderr, "GPU RDP unavailable (%s), drawing on the CPU\n", gfxError(d));
+		gpuDestroy(g);
 		return NULL;
 	}
-	fprintf(stderr, "GPU RDP on %s\n", glesRenderer(g->gl));
-	glesData(g->gl, 0, NULL, RDRAM_SIZE + RDRAM_SIZE / 2);
-	glesData(g->gl, 3, NULL, GPU_LAST_SIZE * 4);
-	glesData(g->gl, 5, NULL, GPU_PATCHES_MAX * 4);
-	g->gatherProgram = glesAddProgram(g->gl, gatherSource, error, sizeof(error));
-	g->applyProgram = g->gatherProgram < 0 ? -1 : glesAddProgram(g->gl, applySource, error, sizeof(error));
-	if (g->applyProgram < 0) {
-		fprintf(stderr, "GPU RDP loads of drawn texels unavailable (%s)\n", error);
+	if (!g->gatherProgram || !g->applyProgram) {
+		fprintf(stderr, "GPU RDP loads of drawn texels unavailable (%s)\n", gfxError(d));
 	}
+	fprintf(stderr, "GPU RDP on %s\n", gfxCaps(d)->renderer);
 	memset(g->patch, 0xFF, sizeof(g->patch));
 	g->stateDirty = g->tmemDirty = true;
 	return g;
+}
+
+static void bindStorage(struct Gpu* g, int binding, GfxBuffer* b, size_t size) {
+	gfxBindBuffer(g->d, binding, (GfxRef) { b ? b : g->noBuffer, 0 }, b ? size : 16);
+}
+
+static void dispatch(struct Gpu* g, GfxProgram* program, uint32_t features, const int* u, int count, unsigned x, unsigned y) {
+	struct GfxState s = { 0 };
+	s.specs[0] = features & ((1u << F_FLAGS) - 1), s.specs[1] = (features >> F_FLAGS) & 3, s.specs[2] = (features >> (F_FLAGS + 2)) & 1;
+	gfxUse(g->d, program, &s);
+	int32_t constants[16] = { 0 };
+	memcpy(constants, u, (size_t) count * sizeof(*u));
+	gfxConstants(g->d, constants, (count + 3) / 4 * 16);
+	gfxDispatch(g->d, (int) x, (int) y, 1);
+}
+
+// Reads [offset, offset + size) of each buffer back from the GPU, one after another, once the work
+// before it is done. Returns NULL on failure.
+static const void* readBack(struct Gpu* g, GfxBuffer* const* buffers, const size_t* offsets, const size_t* sizes, int count) {
+	size_t total = 0;
+	for (int i = 0; i < count; ++i) {
+		total += sizes[i];
+	}
+	if (count == 1) {
+		total = sizes[0];
+	} else if (total > g->readScratchSize) {
+		gfxDestroyBuffer(g->d, g->readScratch);
+		g->readScratch = storage(g->d, total);
+		g->readScratchSize = g->readScratch ? total : 0;
+	}
+	if (total > g->readbackSize) {
+		gfxDestroyReadback(g->d, g->readback);
+		g->readback = gfxCreateReadback(g->d, total);
+		g->readbackSize = g->readback ? total : 0;
+	}
+	if (!g->readback || (count > 1 && !g->readScratch)) {
+		return NULL;
+	}
+	if (count == 1) {
+		gfxReadBuffer(g->d, g->readback, (GfxRef) { buffers[0], offsets[0] }, sizes[0]);
+	} else {
+		size_t at = 0;
+		for (int i = 0; i < count; ++i) {
+			gfxCopyBuffer(g->d, (GfxRef) { g->readScratch, at }, (GfxRef) { buffers[i], offsets[i] }, sizes[i]);
+			at += sizes[i];
+		}
+		gfxReadBuffer(g->d, g->readback, (GfxRef) { g->readScratch, 0 }, total);
+	}
+	return gfxReadbackWait(g->d, g->readback);
+}
+
+// Makes the device current for the GPU RDP's commands. On GL it's a context that takes turns with other
+// contexts on the thread.
+static void gpuUse(struct N64* n) {
+	n64GpuDevice(n);
 }
 
 // The high-resolution images' slots: each 640 by GPU_HI_ROWS at the scale.
@@ -2904,14 +2917,16 @@ static void hiStart(struct Gpu* g, int scale) {
 	if (scale < 2) {
 		return;
 	}
-	char error[2048] = "";
-	g->hiFillProgram = glesAddProgram(g->gl, hiFillSource, error, sizeof(error));
-	if (g->hiFillProgram < 0) {
-		fprintf(stderr, "GPU RDP high resolution unavailable (%s)\n", error);
-		return;
-	}
+	g->hiFillProgram = gfxCreateProgram(g->d, &(struct GfxProgramInfo) { .compute = GFX_CODE(hifill_comp),
+	                                                                      .bindings = { GFX_BIND_STORAGE, [6] = GFX_BIND_STORAGE },
+	                                                                      .constantBytes = 32, .name = "armN64's GPU RDP high resolution" });
 	g->hiScale = scale;
-	glesData(g->gl, 6, NULL, hiSlot(g) * GPU_HI_IMAGES * 4);
+	g->hiBufferSize = hiSlot(g) * GPU_HI_IMAGES * 4;
+	g->hiBuffer = g->hiFillProgram ? storage(g->d, g->hiBufferSize) : NULL;
+	if (!g->hiBuffer) {
+		fprintf(stderr, "GPU RDP high resolution unavailable (%s)\n", gfxError(g->d));
+		g->hiScale = 1, g->hiBufferSize = 0;
+	}
 }
 
 // Rows [from, to) of RDRAM's [addr, addr + len) changed outside the GPU's drawing: the images there
@@ -2935,8 +2950,8 @@ static void hiStale(struct Gpu* g, uint32_t addr, uint32_t len) {
 static void gpuOwn(struct N64* n, struct Gpu* g, uint32_t addr, uint32_t len) {
 	FOR_PAGES(addr, len, p) {
 		if (!(g->page[p] & GPU_PAGE_OWNED)) {
-			glesSubData(g->gl, 0, (size_t) p << 12, &n->rdram[(size_t) p << 12], 0x1000);
-			glesSubData(g->gl, 0, RDRAM_SIZE + ((size_t) p << 11), &n->hidden[(size_t) p << 11], 0x800);
+			gfxUpdateBuffer(g->d, g->rdramBuffer, (size_t) p << 12, &n->rdram[(size_t) p << 12], 0x1000);
+			gfxUpdateBuffer(g->d, g->rdramBuffer, RDRAM_SIZE + ((size_t) p << 11), &n->hidden[(size_t) p << 11], 0x800);
 			g->page[p] |= GPU_PAGE_OWNED;
 		}
 	}
@@ -2951,9 +2966,9 @@ static void hiRefresh(struct N64* n, struct Gpu* g, struct GpuHi* h) {
 	gpuOwn(n, g, h->addr + (uint32_t) h->staleFrom * line, (uint32_t) (h->staleTo - h->staleFrom) * line);
 	int k = g->hiScale, slot = (int) (h - g->hi);
 	int u[8] = { (int) (hiSlot(g) * (size_t) slot), (int) h->addr, h->width, h->staleFrom, h->staleTo, h->size, k, 0 };
-	glesSelectProgram(g->gl, g->hiFillProgram);
-	glesUniforms(g->gl, u, 8);
-	glesDispatch(g->gl, (unsigned) (h->width * k + 15) / 16, (unsigned) ((h->staleTo - h->staleFrom) * k + 15) / 16);
+	bindStorage(g, 0, g->rdramBuffer, RDRAM_SIZE + RDRAM_SIZE / 2);
+	bindStorage(g, 6, g->hiBuffer, g->hiBufferSize);
+	dispatch(g, g->hiFillProgram, 0, u, 8, (unsigned) (h->width * k + 15) / 16, (unsigned) ((h->staleTo - h->staleFrom) * k + 15) / 16);
 	h->staleFrom = h->staleTo = 0;
 }
 
@@ -2981,7 +2996,21 @@ static int hiImage(struct N64* n, struct Gpu* g, uint32_t addr, int width, int s
 }
 
 static void gpuDestroy(struct Gpu* g) {
-	glesDestroy(g->gl);
+	GfxProgram* programs[] = { g->drawProgram, g->gatherProgram, g->applyProgram, g->hiFillProgram };
+	for (size_t i = 0; i < sizeof(programs) / sizeof(*programs); ++i) {
+		if (programs[i]) {
+			gfxDestroyProgram(g->d, programs[i]);
+		}
+	}
+	GfxBuffer* buffers[] = { g->rdramBuffer, g->lastBuffer, g->patchBuffer, g->hiBuffer, g->noBuffer, g->readScratch };
+	for (size_t i = 0; i < sizeof(buffers) / sizeof(*buffers); ++i) {
+		if (buffers[i]) {
+			gfxDestroyBuffer(g->d, buffers[i]);
+		}
+	}
+	if (g->readback) {
+		gfxDestroyReadback(g->d, g->readback);
+	}
 	free(g->states);
 	free(g->rows);
 	free(g->tmem);
@@ -2990,36 +3019,8 @@ static void gpuDestroy(struct Gpu* g) {
 	free(g);
 }
 
-// The program for a batch's features: built the first time, the full one if that fails.
-static int gpuVariant(struct Gpu* g, int features) {
-	for (int i = 0; i < g->variantCount; ++i) {
-		if (g->variantKey[i] == features) {
-			return g->variantProgram[i];
-		}
-	}
-	if (g->variantCount == GPU_VARIANTS) {
-		return 0;
-	}
-	static char source[1 << 16];
-	const char* body = strchr(rdpGpuSource, '\n') + 1;
-	int at = snprintf(source, sizeof(source), "#version 310 es\n");
-	for (int i = 0; i < F_FLAGS; ++i) {
-		at += snprintf(source + at, sizeof(source) - (size_t) at, "#define %s %d\n", featureNames[i], (features >> i) & 1);
-	}
-	at += snprintf(source + at, sizeof(source) - (size_t) at, "#define F_CSIZE %d\n#define F_HIRES %d\n", (features >> F_FLAGS) & 3, (features >> (F_FLAGS + 2)) & 1);
-	snprintf(source + at, sizeof(source) - (size_t) at, "%s", body);
-	char error[2048] = "";
-	int program = glesAddProgram(g->gl, source, error, sizeof(error));
-	if (program < 0) {
-		fprintf(stderr, "GPU RDP variant %x unavailable (%s)\n", features, error);
-		program = 0;
-	}
-	g->variantKey[g->variantCount] = features;
-	g->variantProgram[g->variantCount++] = program;
-	return program;
-}
-
-// What a primitive uses, as gpuVariant's features (conservative: the shader's own tests decide).
+// Returns the features a primitive uses, as the draw program's FEATURES. This is conservative, and the
+// shader's own tests decide.
 static int gpuFeatures(struct RDP* r, int op, int tile) {
 	uint64_t m = r->otherModes;
 	int f = 0;
@@ -3217,7 +3218,7 @@ static bool gpuWrite(struct N64* n, struct RDP* r, uint32_t addr, uint32_t len) 
 // The writes since the last call, now done, into the GPU's RDRAM.
 static void gpuUpdate(struct N64* n, struct Gpu* g) {
 	for (int i = 0; i < g->updateCount; ++i) {
-		glesSubData(g->gl, 0, g->updateFrom[i], &n->rdram[g->updateFrom[i]], g->updateTo[i] - g->updateFrom[i]);
+		gfxUpdateBuffer(g->d, g->rdramBuffer, g->updateFrom[i], &n->rdram[g->updateFrom[i]], g->updateTo[i] - g->updateFrom[i]);
 	}
 	g->updateCount = 0;
 }
@@ -3360,7 +3361,9 @@ static void gpuCollectLast(struct Gpu* g, struct RDP* r) {
 	if (!g->lastUsed) {
 		return;
 	}
-	const uint32_t* last = glesMap(g->gl, 3, 0, g->lastUsed * 4);
+	GfxBuffer* const buffer = g->lastBuffer;
+	size_t const offset = 0, size = g->lastUsed * 4;
+	const uint32_t* last = readBack(g, &buffer, &offset, &size, 1);
 	if (last) {
 		for (int b = 0; b < g->batchCount; ++b) {
 			uint32_t best = 0, at = 0;
@@ -3376,7 +3379,6 @@ static void gpuCollectLast(struct Gpu* g, struct RDP* r) {
 				r->lastCombined = (struct Color) { c & 0x1FF, (c >> 9) & 0x1FF, (c >> 18) & 0x1FF, last[at + 2] & 0x1FF };
 			}
 		}
-		glesUnmap(g->gl, 3);
 	}
 	g->lastUsed = 0;
 	g->batchCount = 0;
@@ -3388,6 +3390,7 @@ static void gpuSubmit(struct N64* n, struct RDP* r) {
 	if (!g->primCount) {
 		return;
 	}
+	gpuUse(n);
 	gpuUpdate(n, g);
 	// The pages it draws to, unless the GPU's copy is already the newest.
 	for (int i = 0; i < g->batchPageCount; ++i) {
@@ -3399,8 +3402,8 @@ static void gpuSubmit(struct N64* n, struct RDP* r) {
 				g->page[p + run] &= ~GPU_PAGE_BATCH;
 				++run;
 			}
-			glesSubData(g->gl, 0, (size_t) p << 12, &n->rdram[(size_t) p << 12], (size_t) run << 12);
-			glesSubData(g->gl, 0, RDRAM_SIZE + ((size_t) p << 11), &n->hidden[(size_t) p << 11], (size_t) run << 11);
+			gfxUpdateBuffer(g->d, g->rdramBuffer, (size_t) p << 12, &n->rdram[(size_t) p << 12], (size_t) run << 12);
+			gfxUpdateBuffer(g->d, g->rdramBuffer, RDRAM_SIZE + ((size_t) p << 11), &n->hidden[(size_t) p << 11], (size_t) run << 11);
 			hiStale(g, (uint32_t) p << 12, (uint32_t) run << 12);
 			for (int k = 0; k < run; ++k) {
 				g->page[p + k] |= GPU_PAGE_OWNED;
@@ -3470,15 +3473,28 @@ static void gpuSubmit(struct N64* n, struct RDP* r) {
 		gpuCollectLast(g, r);
 	}
 	memcpy(d + applyAt, g->apply, g->applyCount * 2 * sizeof(int32_t));
-	glesData(g->gl, 2, d, total * sizeof(int32_t));
-	glesData(g->gl, 1, g->tmem, (size_t) g->tmemCount * 0x1000);
-	if (g->applyCount) {
-		int a[2] = { (int) applyAt, (int) g->applyCount };
-		glesSelectProgram(g->gl, g->applyProgram);
-		glesUniforms(g->gl, a, 2);
-		glesDispatch(g->gl, (unsigned) (g->applyCount + 63) / 64, 1);
-		g->applyCount = 0;
+	// Stream the batch's data and its TMEM snapshots. They stay valid until the batch's submission is
+	// done.
+	size_t const dataBytes = total * sizeof(int32_t), tmemBytes = g->tmemCount ? (size_t) g->tmemCount * 0x1000 : 16;
+	GfxRef dataRef, tmemRef;
+	void* dataAt = gfxStream(g->d, dataBytes, 16, &dataRef);
+	void* tmemAt = dataAt ? gfxStream(g->d, tmemBytes, 16, &tmemRef) : NULL;
+	if (tmemAt) {
+		memcpy(dataAt, d, dataBytes);
+		memcpy(tmemAt, g->tmem, g->tmemCount ? tmemBytes : 0);
+		gfxBindBuffer(g->d, 1, tmemRef, tmemBytes);
+		gfxBindBuffer(g->d, 2, dataRef, dataBytes);
+	} else {
+		fprintf(stderr, "GPU RDP: no GPU memory for a batch (%s)\n", gfxError(g->d));
 	}
+	bindStorage(g, 0, g->rdramBuffer, RDRAM_SIZE + RDRAM_SIZE / 2);
+	bindStorage(g, 3, g->lastBuffer, GPU_LAST_SIZE * 4);
+	bindStorage(g, 5, g->patchBuffer, GPU_PATCHES_MAX * 4);
+	if (tmemAt && g->applyCount && g->applyProgram) {
+		int a[2] = { (int) applyAt, (int) g->applyCount };
+		dispatch(g, g->applyProgram, 0, a, 2, (unsigned) (g->applyCount + 63) / 64, 1);
+	}
+	g->applyCount = 0;
 	// 16-bit pixels go back a word at a time when no word holds pixels of two tiles.
 	bool words = !g->edge && r->colorSize == 2 && !(r->colorAddr & 7) && !(r->colorWidth & 3) && !(r->zAddr & 7);
 	g->edge = false;
@@ -3488,17 +3504,18 @@ static void gpuSubmit(struct N64* n, struct RDP* r) {
 	int u[16] = { (int) binsAt, (int) listsAt, tx0, ty0, (int) across, (int) g->lastUsed, (int) r->colorAddr, (int) r->colorWidth,
 	              r->colorSize, (int) r->zAddr, words, g->hiScale, hiColor, hiDepth, GPU_HI_ROWS, 0 };
 	int const features = g->features | r->colorSize << F_FLAGS;
-	glesSelectProgram(g->gl, gpuVariant(g, features));
 	g->features = 0;
-	glesUniforms(g->gl, u, 16);
-	glesDispatch(g->gl, across, down);
-	// Program 0 (the full one, for a variant that didn't build) would draw RDRAM again.
-	int const hiProgram = hiColor >= 0 ? gpuVariant(g, features | 4 << F_FLAGS) : 0;
-	if (hiProgram) {
-		u[10] = 0;
-		glesSelectProgram(g->gl, hiProgram);
-		glesUniforms(g->gl, u, 16);
-		glesDispatch(g->gl, across * (unsigned) g->hiScale, down * (unsigned) g->hiScale);
+	if (tmemAt) {
+		// hiImage's fill bound its own buffers, so bind the batch's again.
+		bindStorage(g, 0, g->rdramBuffer, RDRAM_SIZE + RDRAM_SIZE / 2);
+		bindStorage(g, 6, g->hiBuffer, g->hiBufferSize);
+		dispatch(g, g->drawProgram, (uint32_t) features, u, 16, across, down);
+		if (hiColor >= 0) {
+			u[10] = 0;
+			dispatch(g, g->drawProgram, (uint32_t) (features | 4 << F_FLAGS), u, 16, across * (unsigned) g->hiScale, down * (unsigned) g->hiScale);
+		}
+		// Submit each batch on its own, because the kernel's GPU hang check times submissions.
+		gfxFlush(g->d);
 	}
 	g->batchBase[g->batchCount] = g->lastUsed;
 	g->batchTiles[g->batchCount++] = across * down;
@@ -3514,6 +3531,7 @@ static void gpuSubmit(struct N64* n, struct RDP* r) {
 // Brings back everything the GPU drew.
 static void gpuSync(struct N64* n, struct RDP* r) {
 	struct Gpu* g = r->gpu;
+	gpuUse(n);
 	++n->stats.glSyncs;
 	gpuSubmit(n, r);
 	gpuUpdate(n, g);
@@ -3521,15 +3539,15 @@ static void gpuSync(struct N64* n, struct RDP* r) {
 	// What the GPU drew with its hidden bits, copied out all at once (each read waits for the GPU):
 	// the bytes drawn, else (too many ranges) every page drawn in, run by run.
 	const int drawn = GPU_PAGE_OWNED | GPU_PAGE_MARKED;
-	static int bindings[RDRAM_SIZE >> 11];
+	static GfxBuffer* buffers[RDRAM_SIZE >> 11];
 	static size_t offsets[RDRAM_SIZE >> 11], sizes[RDRAM_SIZE >> 11];
 	static uint32_t firsts[RDRAM_SIZE >> 12], runs[RDRAM_SIZE >> 12];
 	int count = 0;
 	for (int i = 0; !g->drawnAll && i < g->drawnCount; ++i) {
 		uint32_t from = g->drawnFrom[i] & ~1u, to = (g->drawnTo[i] + 1) & ~1u;
 		firsts[count / 2] = from, runs[count / 2] = to - from;
-		bindings[count] = 0, offsets[count] = from, sizes[count++] = to - from;
-		bindings[count] = 0, offsets[count] = RDRAM_SIZE + (from >> 1), sizes[count++] = (to - from) >> 1;
+		buffers[count] = g->rdramBuffer, offsets[count] = from, sizes[count++] = to - from;
+		buffers[count] = g->rdramBuffer, offsets[count] = RDRAM_SIZE + (from >> 1), sizes[count++] = (to - from) >> 1;
 	}
 	for (int i = 0; g->drawnAll && i < g->markedPageCount; ++i) {
 		int p = g->markedPages[i];
@@ -3547,10 +3565,10 @@ static void gpuSync(struct N64* n, struct RDP* r) {
 			g->page[p + k] &= ~GPU_PAGE_OWNED;
 		}
 		firsts[count / 2] = (uint32_t) p << 12, runs[count / 2] = (uint32_t) run << 12;
-		bindings[count] = 0, offsets[count] = (size_t) p << 12, sizes[count++] = (size_t) run << 12;
-		bindings[count] = 0, offsets[count] = RDRAM_SIZE + ((size_t) p << 11), sizes[count++] = (size_t) run << 11;
+		buffers[count] = g->rdramBuffer, offsets[count] = (size_t) p << 12, sizes[count++] = (size_t) run << 12;
+		buffers[count] = g->rdramBuffer, offsets[count] = RDRAM_SIZE + ((size_t) p << 11), sizes[count++] = (size_t) run << 11;
 	}
-	const uint8_t* m = count ? glesMapRanges(g->gl, bindings, offsets, sizes, count) : NULL;
+	const uint8_t* m = count ? readBack(g, buffers, offsets, sizes, count) : NULL;
 	if (m) {
 		for (int i = 0; i < count / 2; ++i) {
 			memcpy(&n->rdram[firsts[i]], m, runs[i]);
@@ -3558,7 +3576,6 @@ static void gpuSync(struct N64* n, struct RDP* r) {
 			memcpy(&n->hidden[firsts[i] >> 1], m, runs[i] >> 1);
 			m += runs[i] >> 1;
 		}
-		glesUnmap(g->gl, 0);
 	}
 	// Its copy of those pages stays as new as RDRAM: it keeps them, and writes there come to gpuWrite
 	// (reads go ahead).
@@ -3573,13 +3590,14 @@ static void gpuSync(struct N64* n, struct RDP* r) {
 	g->overCount = 0;
 	n->rdpPending = false;
 	if (g->patched) {
-		const uint32_t* v = glesMap(g->gl, 5, 0, g->patchUsed * 4);
+		GfxBuffer* const buffer = g->patchBuffer;
+		size_t const offset = 0, size = g->patchUsed * 4;
+		const uint32_t* v = readBack(g, &buffer, &offset, &size, 1);
 		for (int d = 0; v && d < 0x1000; ++d) {
 			if (g->patch[d] >= 0) {
 				r->tmem[d] = (uint8_t) v[g->patch[d]];
 			}
 		}
-		glesUnmap(g->gl, 5);
 		memset(g->patch, 0xFF, sizeof(g->patch));
 		g->patched = 0;
 	}
@@ -3592,9 +3610,10 @@ static void gpuSync(struct N64* n, struct RDP* r) {
 // buffer full.
 static bool gpuLoadDrawn(struct N64* n, struct RDP* r, const uint64_t* w, int op) {
 	struct Gpu* g = r->gpu;
-	if (g->applyProgram < 0 || g->drawnAll) {
+	if (!g->applyProgram || !g->gatherProgram || g->drawnAll) {
 		return false;
 	}
+	gpuUse(n);
 	gpuSubmit(n, r);
 	gpuUpdate(n, g);
 	memset(g->source, 0xFF, sizeof(g->source));
@@ -3628,11 +3647,11 @@ static bool gpuLoadDrawn(struct N64* n, struct RDP* r, const uint64_t* w, int op
 	if (!m) {
 		return true;
 	}
-	glesSubData(g->gl, 5, g->patchUsed * 4, addrs, m * 4);
+	gfxUpdateBuffer(g->d, g->patchBuffer, g->patchUsed * 4, addrs, m * 4);
 	int u[2] = { (int) g->patchUsed, (int) m };
-	glesSelectProgram(g->gl, g->gatherProgram);
-	glesUniforms(g->gl, u, 2);
-	glesDispatch(g->gl, (m + 63) / 64, 1);
+	bindStorage(g, 0, g->rdramBuffer, RDRAM_SIZE + RDRAM_SIZE / 2);
+	bindStorage(g, 5, g->patchBuffer, GPU_PATCHES_MAX * 4);
+	dispatch(g, g->gatherProgram, 0, u, 2, (m + 63) / 64, 1);
 	g->patchUsed += m;
 	return true;
 }
@@ -3655,10 +3674,11 @@ static void gpuSyncRead(struct N64* n, struct RDP* r, uint32_t addr, uint32_t le
 			to = b > to ? b : to;
 		}
 	}
+	gpuUse(n);
 	++n->stats.glSyncs;
 	gpuSubmit(n, r);
 	gpuUpdate(n, g);
-	static int bindings[GPU_RANGES * 2];
+	static GfxBuffer* buffers[GPU_RANGES * 2];
 	static size_t offsets[GPU_RANGES * 2], sizes[GPU_RANGES * 2];
 	uint32_t pieceFrom[GPU_RANGES], pieceTo[GPU_RANGES];
 	int pieces = 0, count = 0;
@@ -3669,10 +3689,10 @@ static void gpuSyncRead(struct N64* n, struct RDP* r, uint32_t addr, uint32_t le
 			continue;
 		}
 		pieceFrom[pieces] = a, pieceTo[pieces++] = b;
-		bindings[count] = 0, offsets[count] = a, sizes[count++] = b - a;
-		bindings[count] = 0, offsets[count] = RDRAM_SIZE + (a >> 1), sizes[count++] = (b - a) >> 1;
+		buffers[count] = g->rdramBuffer, offsets[count] = a, sizes[count++] = b - a;
+		buffers[count] = g->rdramBuffer, offsets[count] = RDRAM_SIZE + (a >> 1), sizes[count++] = (b - a) >> 1;
 	}
-	const uint8_t* m = count ? glesMapRanges(g->gl, bindings, offsets, sizes, count) : NULL;
+	const uint8_t* m = count ? readBack(g, buffers, offsets, sizes, count) : NULL;
 	if (!m) {
 		return;
 	}
@@ -3683,7 +3703,6 @@ static void gpuSyncRead(struct N64* n, struct RDP* r, uint32_t addr, uint32_t le
 		memcpy(&n->hidden[a >> 1], m, (b - a) >> 1);
 		m += (b - a) >> 1;
 	}
-	glesUnmap(g->gl, 0);
 	// Drawn ranges lose the part read back; one with it in its middle keeps it (back again later).
 	for (int i = 0; i < g->drawnCount; ++i) {
 		uint32_t a = g->drawnFrom[i], b = g->drawnTo[i];
@@ -3698,14 +3717,23 @@ static void gpuSyncRead(struct N64* n, struct RDP* r, uint32_t addr, uint32_t le
 	}
 }
 
+// Brings the GPU RDP's drawing back into RDRAM and destroys its objects when its device goes away (a
+// frontend's Vulkan context ending). It starts again on the next device with a new copy of RDRAM.
+void rdpGpuRelease(struct N64* n) {
+	if (!n->rdp || !n->rdp->gpu) {
+		return;
+	}
+	rdpWait(n);
+	gpuDestroy(n->rdp->gpu);
+	n->rdp->gpu = NULL;
+	for (uint32_t p = 0; p < (RDRAM_SIZE >> 12); ++p) {
+		n->pageFlags[p] &= (uint8_t) ~PAGE_RDP;
+	}
+}
+
 // The GPU RDP's high-resolution scale (N64_GPU_SCALE), 1 without one.
 int rdpGpuScale(struct N64* n) {
 	return n->rdp && n->rdp->gpu ? n->rdp->gpu->hiScale : 1;
-}
-
-// Where the VI keeps its high-resolution program's index in the GPU RDP's context.
-int* rdpGpuViProgram(struct N64* n) {
-	return n->rdp && n->rdp->gpu ? &n->rdp->gpu->viProgram : NULL;
 }
 
 // The high-resolution image holding the picture the VI shows from origin (stride pixels a row,
@@ -3725,6 +3753,7 @@ bool rdpGpuHires(struct N64* n, uint32_t origin, int stride, bool wide, int rows
 		if (top + rows > GPU_HI_ROWS) {
 			continue;
 		}
+		gpuUse(n);
 		hiRefresh(n, g, h);
 		*base = (int) (hiSlot(g) * (size_t) i);
 		*x = left * g->hiScale, *y = top * g->hiScale;
@@ -3733,26 +3762,28 @@ bool rdpGpuHires(struct N64* n, uint32_t origin, int stride, bool wide, int rows
 	return false;
 }
 
-// The GPU RDP's context, with its copy of RDRAM [addr, addr + len) and those bytes' hidden bits
-// as new as RDRAM's, for work on the GPU that reads them after what it drew (the VI); NULL without
-// the GPU RDP. Nothing waits: the GPU takes the work in order.
-struct Gles* rdpGpuShare(struct N64* n, uint32_t addr, uint32_t len) {
+// Returns the GPU RDP's buffers, with its copy of RDRAM [addr, addr + len) and those bytes' hidden bits
+// brought up to date with RDRAM. This is for GPU work that reads them after what the RDP drew, like the
+// VI. Returns false without the GPU RDP. Nothing waits, because the GPU runs the work in order.
+bool rdpGpuShare(struct N64* n, uint32_t addr, uint32_t len, struct RdpGpuShared* shared) {
 	struct RDP* r = n->rdp;
 	if (!r || !r->gpu) {
-		return NULL;
+		return false;
 	}
 	struct Gpu* g = r->gpu;
+	gpuUse(n);
 	gpuSubmit(n, r);
 	gpuUpdate(n, g);
 	// Pages the GPU doesn't own are newer in RDRAM.
 	FOR_PAGES(addr, len, p) {
 		if (!(g->page[p] & GPU_PAGE_OWNED)) {
-			glesSubData(g->gl, 0, (size_t) p << 12, &n->rdram[(size_t) p << 12], 0x1000);
-			glesSubData(g->gl, 0, RDRAM_SIZE + ((size_t) p << 11), &n->hidden[(size_t) p << 11], 0x800);
+			gfxUpdateBuffer(g->d, g->rdramBuffer, (size_t) p << 12, &n->rdram[(size_t) p << 12], 0x1000);
+			gfxUpdateBuffer(g->d, g->rdramBuffer, RDRAM_SIZE + ((size_t) p << 11), &n->hidden[(size_t) p << 11], 0x800);
 			hiStale(g, (uint32_t) p << 12, 0x1000);
 		}
 	}
-	return g->gl;
+	*shared = (struct RdpGpuShared) { g->d, g->rdramBuffer, RDRAM_SIZE + RDRAM_SIZE / 2, g->hiBuffer, g->hiBufferSize };
+	return true;
 }
 
 // A command, with the GPU drawing.
@@ -3986,7 +4017,7 @@ float rdpDepthIn(struct N64* n, uint32_t zAddr, uint32_t width, int x, int y) {
 static struct RDP* beginCommands(struct N64* n, uint64_t* begin) {
 	struct RDP* r = state(n);
 	if (n->rdpGpu && !r->gpu) {
-		r->gpu = gpuCreate();
+		r->gpu = gpuCreate(n);
 		n->rdpGpu = r->gpu != NULL;
 		const char* scale = n->settings ? n->settings("N64_GPU_SCALE") : getenv("N64_GPU_SCALE");
 		if (r->gpu) {

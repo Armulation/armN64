@@ -84,8 +84,9 @@ static void blankRunning(uint8_t* machine) {
 	BLANK(links), BLANK(linkCount), BLANK(linkCap), BLANK(linkGen), BLANK(vpages), BLANK(vpageFillCount);
 	BLANK(useRspJit), BLANK(rspArena), BLANK(rspUsed), BLANK(rspEnter), BLANK(rspLeave), BLANK(rspCodeGen);
 	BLANK(rdpTap), BLANK(rdpThreads), BLANK(rdpGpu), BLANK(rdpGl), BLANK(glr), BLANK(glrScale);
-	BLANK(rspThread), BLANK(rspWindow), BLANK(viGpu), BLANK(viFilters), BLANK(viGles), BLANK(viSharedProgram);
-	BLANK(pictureGles), BLANK(pictureBinding), BLANK(pictureRgba), BLANK(skip.on), BLANK(skip.automatic);
+	BLANK(rspThread), BLANK(rspWindow), BLANK(viGpu), BLANK(viFilters), BLANK(glrHost), BLANK(gpuDevice), BLANK(gpuDeviceFailed);
+	BLANK(viProgram), BLANK(viNoBuffer), BLANK(picture), BLANK(pictureWidth), BLANK(pictureHeight), BLANK(pictureCapacityWidth);
+	BLANK(pictureCapacityHeight), BLANK(pictureReadback), BLANK(pictureReadbackSize), BLANK(skip.on), BLANK(skip.automatic);
 	BLANK(lastPicture), BLANK(viKept), BLANK(viPool), BLANK(lastWidth), BLANK(lastHeight), BLANK(settings);
 	BLANK(audio), BLANK(audioCapacity), BLANK(audioCount), BLANK(plugged), BLANK(pak), BLANK(pad);
 	for (int i = 0; i < 4; ++i) {
@@ -288,11 +289,14 @@ bool n64StateLoad(struct N64* n, const void* data, size_t size, bool quick) {
 	n->rdpTap = was->rdpTap, n->rdpThreads = was->rdpThreads, n->rdpGpu = was->rdpGpu, n->rdpGl = was->rdpGl;
 	n->glr = was->glr, n->glrScale = was->glrScale;
 	n->rspThread = was->rspThread, n->rspWindow = was->rspWindow;
-	n->viGpu = was->viGpu, n->viFilters = was->viFilters, n->viGles = was->viGles;
-	// The GPU RDP starts again (rdpStateLoad): the VI's program goes into its new context, and a
-	// picture still in the old one isn't shown.
-	n->viSharedProgram = was->viSharedProgram < 0 ? -1 : 0;
-	n->pictureGles = was->pictureBinding == 4 ? NULL : was->pictureGles, n->pictureBinding = was->pictureBinding, n->pictureRgba = was->pictureRgba;
+	n->viGpu = was->viGpu, n->viFilters = was->viFilters;
+	// Keep the host, the device the GPU RDP and VI draw on, and the VI's objects on it. The GPU RDP
+	// starts again on that device (rdpStateLoad).
+	n->glrHost = was->glrHost, n->gpuDevice = was->gpuDevice, n->gpuDeviceFailed = was->gpuDeviceFailed;
+	n->viProgram = was->viProgram, n->viNoBuffer = was->viNoBuffer, n->picture = was->picture;
+	n->pictureWidth = was->pictureWidth, n->pictureHeight = was->pictureHeight;
+	n->pictureCapacityWidth = was->pictureCapacityWidth, n->pictureCapacityHeight = was->pictureCapacityHeight;
+	n->pictureReadback = was->pictureReadback, n->pictureReadbackSize = was->pictureReadbackSize;
 	n->skip.on = was->skip.on;
 	n->skip.automatic = was->skip.automatic;
 	n->lastPicture = was->lastPicture, n->viKept = was->viKept, n->viPool = was->viPool;
