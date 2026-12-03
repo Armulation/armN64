@@ -178,7 +178,10 @@ static bool createDevice(struct retro_vulkan_context* context, VkInstance instan
 	}
 	// A queue for graphics and compute that presents to the surface.
 	VkQueueFamilyProperties props[16];
-	uint32_t familyCount = 16;
+	// Query the count first: PowerVR's Vulkan driver leaves it unchanged when NULL is skipped.
+	uint32_t familyCount = 0;
+	families(gpu, &familyCount, NULL);
+	familyCount = familyCount > 16 ? 16 : familyCount;
 	families(gpu, &familyCount, props);
 	uint32_t family = UINT32_MAX;
 	for (uint32_t i = 0; i < familyCount && family == UINT32_MAX; ++i) {

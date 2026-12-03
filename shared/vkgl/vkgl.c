@@ -835,24 +835,45 @@ static bool ordering(VkInstance instance, PFN_vkGetInstanceProcAddr get, VkPhysi
 	return o->order.rasterizationOrderColorAttachmentAccess;
 }
 
+// Query the count first before filling a fixed buffer: PowerVR's Vulkan driver leaves count
+// unchanged instead of shrinking it when the NULL query is skipped.
+static uint32_t listPhysicalDevices(PFN_vkEnumeratePhysicalDevices enumerate, VkInstance instance, VkPhysicalDevice* out, uint32_t max) {
+	uint32_t n = 0;
+	if (!enumerate || enumerate(instance, &n, NULL) != VK_SUCCESS || !n) {
+		return 0;
+	}
+	n = n > max ? max : n;
+	return enumerate(instance, &n, out) >= 0 ? n : 0;
+}
+
+static uint32_t listQueueFamilies(PFN_vkGetPhysicalDeviceQueueFamilyProperties families, VkPhysicalDevice gpu, VkQueueFamilyProperties* out, uint32_t max) {
+	uint32_t n = 0;
+	if (!families) {
+		return 0;
+	}
+	families(gpu, &n, NULL);
+	n = n > max ? max : n;
+	families(gpu, &n, out);
+	return n;
+}
+
 // The GPU a device goes on: discrete, then integrated, then any, with a graphics queue.
 static VkPhysicalDevice bestGpu(VkInstance instance, PFN_vkGetInstanceProcAddr get) {
 	PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices) get(instance, "vkEnumeratePhysicalDevices");
 	PFN_vkGetPhysicalDeviceProperties properties = (PFN_vkGetPhysicalDeviceProperties) get(instance, "vkGetPhysicalDeviceProperties");
 	PFN_vkGetPhysicalDeviceQueueFamilyProperties families = (PFN_vkGetPhysicalDeviceQueueFamilyProperties) get(instance, "vkGetPhysicalDeviceQueueFamilyProperties");
-	VkPhysicalDevice gpus[16];
-	uint32_t count = 16;
-	if (!enumerate || !properties || !families || enumerate(instance, &count, gpus) < 0) {
+	if (!properties || !families) {
 		return VK_NULL_HANDLE;
 	}
+	VkPhysicalDevice gpus[16];
+	uint32_t const count = listPhysicalDevices(enumerate, instance, gpus, 16);
 	VkPhysicalDevice best = VK_NULL_HANDLE;
 	int bestRank = -1;
 	for (uint32_t i = 0; i < count; ++i) {
 		VkPhysicalDeviceProperties p;
 		properties(gpus[i], &p);
 		VkQueueFamilyProperties f[16];
-		uint32_t n = 16;
-		families(gpus[i], &n, f);
+		uint32_t const n = listQueueFamilies(families, gpus[i], f, 16);
 		for (uint32_t k = 0; k < n; ++k) {
 			int const rank = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
 			if ((f[k].queueFlags & VK_QUEUE_GRAPHICS_BIT) && rank > bestRank) {
@@ -873,8 +894,7 @@ bool vkglMakeDevice(VkInstance instance, VkPhysicalDevice gpu, VkSurfaceKHR surf
 		return false;
 	}
 	VkQueueFamilyProperties f[16];
-	uint32_t n = 16;
-	families(gpu, &n, f);
+	uint32_t const n = listQueueFamilies(families, gpu, f, 16);
 	// One family for graphics, compute and the surface if there is one, else one for each.
 	uint32_t graphics = UINT32_MAX, present = UINT32_MAX;
 	for (uint32_t i = 0; i < n; ++i) {
@@ -949,16 +969,14 @@ static bool ownDevice(char* error, size_t errorSize) {
 		return fail(error, errorSize, "no Vulkan instance");
 	}
 	VkPhysicalDevice gpus[16];
-	uint32_t count = 16;
-	vkEnumeratePhysicalDevices(V.instance, &count, gpus);
+	uint32_t const count = listPhysicalDevices(vkEnumeratePhysicalDevices, V.instance, gpus, 16);
 	int best = -1, bestRank = -1;
 	uint32_t bestFamily = 0;
 	for (uint32_t i = 0; i < count; ++i) {
 		VkPhysicalDeviceProperties p;
 		vkGetPhysicalDeviceProperties(gpus[i], &p);
 		VkQueueFamilyProperties families[16];
-		uint32_t n = 16;
-		vkGetPhysicalDeviceQueueFamilyProperties(gpus[i], &n, families);
+		uint32_t const n = listQueueFamilies(vkGetPhysicalDeviceQueueFamilyProperties, gpus[i], families, 16);
 		for (uint32_t f = 0; f < n; ++f) {
 			if (!(families[f].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
 				continue;
