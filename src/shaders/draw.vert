@@ -21,19 +21,26 @@ layout(std140, set = 0, binding = 8) uniform Draw {
 	ivec4 cover;
 } u;
 
+// MARK builds the mark program, which only needs the position because blit.frag reads none of the rest.
+#ifndef MARK
 layout(location = 0) out vec4 vShade;
 layout(location = 1) out vec3 vTex;
 layout(location = 2) flat out uint vSeq;
 layout(location = 3) flat out ivec4 vEdges0;
 layout(location = 4) flat out ivec4 vEdges1;
+#endif
 
 void main() {
+#ifndef MARK
 	vSeq = aSeq;
 	vEdges0 = aEdges0;
 	vEdges1 = aEdges1;
+#endif
 	// Depth in Vulkan's 0 to 1 range. gfx converts it to GL's range on GL.
 	gl_Position = vec4(aPos.x / u.size.x * 2.0 - 1.0, aPos.y / u.size.y * 2.0 - 1.0, aPos.z * (262136.0 / 262143.0), 1.0);
+#ifndef MARK
 	float q = u.persp != 0 ? aPos.w : 1.0;
 	vShade = aShade;
 	vTex = vec3(aTex * q, q);
+#endif
 }

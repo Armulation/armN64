@@ -62,6 +62,7 @@ armulators_spirv(n64 src/shaders/rdp.comp src/shaders/vi.comp src/shaders/gather
 # More draw.frag variants: one that writes the primitive's depth (DEPTH), one that reads the image where
 # it draws (FETCH), and one that does both.
 armulators_spirv(n64 src/shaders/draw.frag DEFINES DEPTH PREFIX depth_)
+armulators_spirv(n64 src/shaders/draw.vert DEFINES MARK PREFIX mark_)
 armulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH PREFIX fetch_)
 armulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH DEPTH PREFIX fetch_depth_)
 # A GPU RDP variant that reads and writes RDRAM and TMEM a byte or halfword at a time (8- and 16-bit

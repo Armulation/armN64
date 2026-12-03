@@ -14,6 +14,7 @@
 #include "depth_draw.frag.h"
 #include "draw.frag.h"
 #include "draw.vert.h"
+#include "mark_draw.vert.h"
 #include "fetch_depth_draw.frag.h"
 #include "fetch_draw.frag.h"
 
@@ -2748,7 +2749,7 @@ struct Glr* glrCreate(struct N64* n) {
 	}
 	g->blit = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(blit_vert), .fragment = GFX_CODE(blit_frag),
 	                                                         .bindings = { GFX_BIND_TEXTURE }, .constantBytes = 16, .specs = 1, .name = "blit" });
-	g->mark = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(draw_vert), .fragment = GFX_CODE(blit_frag),
+	g->mark = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(mark_draw_vert), .fragment = GFX_CODE(blit_frag),
 	                                                         .bindings = { [0] = GFX_BIND_TEXTURE, [BIND_UNIFORMS] = GFX_BIND_UNIFORM },
 	                                                         .constantBytes = 16, .specs = 1, .name = "mark" });
 	g->depthProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .vertex = GFX_CODE(blit_vert), .fragment = GFX_CODE(depth_frag),
