@@ -34,3 +34,6 @@ target_include_directories(glslang PUBLIC ${GLSLANG} ${CMAKE_BINARY_DIR}/glslang
 target_compile_definitions(glslang PUBLIC ENABLE_SPIRV GLSLANG_OSINCLUDE_UNIX ENABLE_OPT=0)
 target_compile_options(glslang PRIVATE -w)
 target_link_libraries(glslang Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+	target_link_libraries(glslang stdc++fs)
+endif()
