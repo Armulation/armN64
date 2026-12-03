@@ -76,12 +76,15 @@ target_link_libraries(n64run n64)
 set_target_properties(n64run PROPERTIES LINKER_LANGUAGE ${ARMN64_LINKER_LANGUAGE})
 
 # The libretro core.
-# The Controller Pak manager's font (Inter, OFL) as a C array.
+# The Controller Pak manager's font (Inter, OFL) as a C array. The core and the app both compile
+# paks.c, so the file is made by a target of its own that both wait for: listed in both, it would be
+# written twice at once in a parallel make.
 set(PAKS_FONT ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/Inter-Medium.otf)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc
 	COMMAND ${CMAKE_COMMAND} -DFONTS=${PAKS_FONT} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc -P ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/embed.cmake
 	DEPENDS ${PAKS_FONT} ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/embed.cmake VERBATIM)
-set(PAKS_SOURCES libretro/paks.c ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc)
+add_custom_target(armn64-paks-font DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc)
+set(PAKS_SOURCES libretro/paks.c)
 set(PAKS_INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shared)
 
 # Games on top of a cheat cartridge read out of a .zip too, where zlib is there.
@@ -89,6 +92,7 @@ find_package(ZLIB QUIET)
 add_library(armn64_libretro SHARED libretro/libretro.c libretro/games.c shared/libretro/options.c shared/libretro/stick.c ${PAKS_SOURCES})
 target_include_directories(armn64_libretro PRIVATE ${PAKS_INCLUDES} shared/libretro)
 target_link_libraries(armn64_libretro n64)
+add_dependencies(armn64_libretro armn64-paks-font)
 if(ZLIB_FOUND)
 	set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS ARMN64_ZIP)
 	target_link_libraries(armn64_libretro ZLIB::ZLIB)
@@ -108,4 +112,5 @@ if(ARMN64_APP)
 	endif()
 	armulators_app(armn64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB} ${APP_VULKAN_ARGS})
+	add_dependencies(armn64-app armn64-paks-font)
 endif()
