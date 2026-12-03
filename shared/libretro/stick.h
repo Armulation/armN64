@@ -2,8 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
-#ifndef MAGULATORS_STICK_H
-#define MAGULATORS_STICK_H
+#ifndef ARMULATORS_STICK_H
+#define ARMULATORS_STICK_H
 
 // Stick calibration: how far each port's sticks really reach all the way round, learned as they're
 // used and kept in a file, so a stick that falls short somewhere (or reaches past a circle, as a

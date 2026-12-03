@@ -1,4 +1,4 @@
-# The standalone app's AppImages and APK, built by Magulators' workflow, for each release.
+# The standalone app's AppImages and APK, built by Armulators' workflow, for each release.
 name: release
 
 on:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   app:
-    uses: MagnominusGit/Magulators/.github/workflows/app.yml@main
+    uses: MagnominusGit/Armulators/.github/workflows/app.yml@main
     with:
       release: ${{ github.event.release.tag_name }}
     secrets:

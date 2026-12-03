@@ -561,7 +561,7 @@ static void load_samples_PCM16(struct hle_t* hle, uint32_t voice_ptr, int16_t *s
 
     HleVerboseMessage(hle->user_defined, "Format: PCM16");
 
-    /* magN64: the copies kept to the buffer (stray voice data must not overrun the stack) */
+    /* armN64: the copies kept to the buffer (stray voice data must not overrun the stack) */
     if (count > SAMPLE_BUFFER_SIZE)
         count = SAMPLE_BUFFER_SIZE;
 
@@ -594,7 +594,7 @@ static void load_samples_ADPCM(struct hle_t* hle, uint32_t voice_ptr, int16_t *s
     HleVerboseMessage(hle->user_defined, "Loading ADPCM table: %08x", adpcm_table_ptr);
     dram_load_u16(hle, (uint16_t *)adpcm_table, adpcm_table_ptr, 128);
 
-    /* magN64: the frames kept to the buffers (stray voice data must not overrun the stack) */
+    /* armN64: the frames kept to the buffers (stray voice data must not overrun the stack) */
     if (u8_3c > SAMPLE_BUFFER_SIZE / 32)
         u8_3c = SAMPLE_BUFFER_SIZE / 32;
 
@@ -745,7 +745,7 @@ static void mix_voice_samples(struct hle_t* hle, musyx_t *musyx,
         if (dist >= 0)
             sample = sample_restart + dist;
 
-        /* apply resample filter (magN64: silence for a position outside the buffer, from stray
+        /* apply resample filter (armN64: silence for a position outside the buffer, from stray
          * voice data) */
         v = sample - samples >= 0 && sample - samples <= SAMPLE_BUFFER_SIZE - 4 ? clamp_s16(dot4(sample, lut)) : 0;
 

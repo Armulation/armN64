@@ -1,9 +1,9 @@
-# magN64
+# armN64
 
 A lean, low-level Nintendo 64 libretro core, with its own standalone app, for x86-64 and ARM
 handhelds.
 
-Every part of magN64 emulates hardware. There is no game-specific microcode, no per-game timing value
+Every part of armN64 emulates hardware. There is no game-specific microcode, no per-game timing value
 and no per-game graphics fix: the RSP can always run the game's own microcode, and the RDP is
 emulated from its command stream. The only per-game data is what a cartridge can't report about
 itself, such as its save chip. It is exact where a game can see it (interrupt order, DMA and VI
@@ -14,9 +14,9 @@ first. Please report problems in Issues.
 
 ## Legal
 
-- **Your own games.** magN64 comes with no games and doesn't download any. Play only games you own,
-  dumped from your own cartridges or bought legally. magN64 doesn't support or promote piracy.
-- **Not Nintendo.** magN64 is an independent project, not affiliated with or endorsed by Nintendo.
+- **Your own games.** armN64 comes with no games and doesn't download any. Play only games you own,
+  dumped from your own cartridges or bought legally. armN64 doesn't support or promote piracy.
+- **Not Nintendo.** armN64 is an independent project, not affiliated with or endorsed by Nintendo.
   Nintendo 64, 64DD, Controller Pak, Rumble Pak and Transfer Pak are trademarks of Nintendo, and the
   64DD's IPL is Nintendo's copyright.
 
@@ -27,7 +27,7 @@ first. Please report problems in Issues.
 - 64DD disks (`.ndd`), with the drive's IPL as `64DD_IPL.bin` in the frontend's system folder. A
   disk's changes are kept with the saves, as `<disk name>.ndd.sav`.
 - Up to four controllers, each with a Controller Pak, Rumble Pak or Transfer Pak. A Transfer Pak
-  holds the Game Boy ROM in `system/magN64/TransferPak1` (to `4`), with its save beside it.
+  holds the Game Boy ROM in `system/armN64/TransferPak1` (to `4`), with its save beside it.
 - GameShark cheats, RetroAchievements (with memory as mupen64plus-next lays it out, which the sets
   are made on), save states, rewind and run-ahead.
 - Cheat cartridges: a GameShark Pro or Action Replay Pro ROM (a file named for one) runs as the
@@ -112,7 +112,7 @@ effect while the game runs, the Expansion Pak's when the game restarts.
 
 - **Renderer.** GL is the fastest and can draw above the N64's resolution, but isn't exact. Vulkan
   is the GL renderer drawing with Vulkan, with the same pictures: RetroArch switches to its Vulkan
-  video driver for it, and magN64 uses it by itself when RetroArch already runs Vulkan. Switching to
+  video driver for it, and armN64 uses it by itself when RetroArch already runs Vulkan. Switching to
   or from Vulkan takes effect when the game is opened again (Close Content, then the game), since
   RetroArch sets up its graphics only as a game loads; GL, CPU and GPU switch among themselves at
   once. CPU and GPU draw exactly as the console does at its own resolution: CPU on the processor
@@ -140,7 +140,7 @@ effect while the game runs, the Expansion Pak's when the game restarts.
 - **Stick Calibration.** Learns how far each controller's stick really reaches all the way round
   and evens it out to a full circle, so a stick that falls short on the diagonals still reaches the
   N64's full tilt (and the gate's corners with Octagonal Stick Gate). Roll the stick slowly around
-  its edge once. It's kept in `system/magN64/sticks.txt`; Reset Stick Calibration starts it over.
+  its edge once. It's kept in `system/armN64/sticks.txt`; Reset Stick Calibration starts it over.
 - **C Buttons on Face Buttons.** On by default. With R2 held, the face buttons press the C buttons
   in the same places (top C-Up, left C-Left, bottom C-Down, right C-Right) instead of A and B. Not
   with Left / Right Stick, Both Sticks or Dual Controllers, which use R2.
@@ -174,29 +174,29 @@ delete, export, import and format the paks' notes; B closes it.
 ## Building
 
     cmake -S . -B build -G Ninja
-    ninja -C build magn64_libretro
+    ninja -C build armn64_libretro
 
-This makes `magn64_libretro.so`; `libretro/magn64_libretro.info` goes in RetroArch's info directory.
+This makes `armn64_libretro.so`; `libretro/armn64_libretro.info` goes in RetroArch's info directory.
 The recompilers have backends for x86-64 and AArch64; other CPUs run the interpreters. Each release
 carries the core for x86-64 and 64-bit ARM Linux, with the AppImages and the APK. `n64run` is the
 headless test tool (see Diagnostics).
 
 ## Standalone app
 
-`magn64` runs games in a window without RetroArch. It is Magulators' app (the `magulators`
-submodule), which magGBA and magNES share; magN64 gives it its names, systems, keys and icons
+`armn64` runs games in a window without RetroArch. It is Armulators' app (the `armulators`
+submodule), which armGBA and armNES share; armN64 gives it its names, systems, keys and icons
 (`app.cmake`) and its hooks (`app/`). The GPU renderers draw in a GL context the app makes for the
 core, as RetroArch does.
 
     git submodule update --init
-    cmake -S . -B build -G Ninja -DMAGN64_APP=ON
-    ninja -C build magn64-app
+    cmake -S . -B build -G Ninja -DARMN64_APP=ON
+    ninja -C build armn64-app
 
-`magulators/package/appimage/build.sh`, then `package.sh` beside it, make AppImages for x86-64 and
+`armulators/package/appimage/build.sh`, then `package.sh` beside it, make AppImages for x86-64 and
 64-bit ARM Linux in a Debian 11 container (Docker), with SDL2 built in.
-`magulators/package/android/build.sh` makes the Android APK.
+`armulators/package/android/build.sh` makes the Android APK.
 
-Run `magn64 game.z64` (or a `.n64`, `.v64`, `.ndd`, `.zip` or `.7z` file), or drop a game on the
+Run `armn64 game.z64` (or a `.n64`, `.v64`, `.ndd`, `.zip` or `.7z` file), or drop a game on the
 window. Esc, a controller's Hotkey + X or a right-click opens the menu, where all of these can be
 changed. The keyboard's keys are mupen64plus's:
 
@@ -210,9 +210,9 @@ changed. The keyboard's keys are mupen64plus's:
 | X, C, Z | L, R, Z |
 
 The app's own keys (Tab fast-forward, R rewind, P pause, F2 restart, F5 and F7 states, F12
-screenshot and so on) and controller hotkeys are those of magGBA's and magNES's app; see magGBA's
-README. Its settings are in `~/.config/magn64`, with the 64DD IPL and Transfer Pak ROMs in its
-`system` folder, and its saves, states and screenshots in `~/.local/share/magn64`. On ROCKNIX it
+screenshot and so on) and controller hotkeys are those of armGBA's and armNES's app; see armGBA's
+README. Its settings are in `~/.config/armn64`, with the 64DD IPL and Transfer Pak ROMs in its
+`system` folder, and its saves, states and screenshots in `~/.local/share/armn64`. On ROCKNIX it
 follows ROCKNIX's other standalone emulators' folders.
 
 ## Accuracy
@@ -301,7 +301,7 @@ Code taken from other projects, each under its own license (see License):
 - **Inter** (The Inter Project Authors, OFL-1.1): the Controller Pak Manager's font, in `shared/`.
 - **glslang** (Khronos Group and contributors, BSD-3-Clause and others, `deps/glslang/LICENSE.txt`):
   compiles the Vulkan renderer's shaders, the parts the build uses of 16.5.0 in `deps/glslang/`.
-  Its two Apache-2.0 SPIR-V headers are replaced by magN64's own `hex_float.h`.
+  Its two Apache-2.0 SPIR-V headers are replaced by armN64's own `hex_float.h`.
 - **Vulkan headers** (Khronos Group, Apache-2.0 OR MIT), in `deps/vulkan/`, and RetroArch's
   `libretro_vulkan.h` (MIT).
 
@@ -312,7 +312,7 @@ by rasky, meeq and others.
 
 ## AI assistance
 
-magN64 was written with heavy use of an AI coding assistant, Anthropic's Claude (through Claude
+armN64 was written with heavy use of an AI coding assistant, Anthropic's Claude (through Claude
 Code). Most of the code, comments and documentation were drafted by it at Magnominus's direction. He
 chose what to build and decides what goes in. Each change was tested on his PCs and handhelds first,
 and the accuracy and speed claims here come from those tests, not from the assistant's word.
@@ -320,6 +320,6 @@ and the accuracy and speed claims here come from those tests, not from the assis
 ## License
 
 Licensed under the GNU General Public License, version 2 or (at your option) any later version
-(`LICENSE`). GLideN64's code is GPL-2.0 only, so a build of magN64 as a whole is under GPL-2.0.
+(`LICENSE`). GLideN64's code is GPL-2.0 only, so a build of armN64 as a whole is under GPL-2.0.
 Parts from other projects keep their own notices in their files (see Credits); `src/audio_hle/`
 has its own `LICENSES`.

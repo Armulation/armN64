@@ -20,7 +20,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 
-#ifdef MAGN64_ZIP
+#ifdef ARMN64_ZIP
 #include <zlib.h>
 #endif
 
@@ -80,7 +80,7 @@ static int byWhen(const void* a, const void* b) {
 
 size_t gamesBeside(const char* loadedPath, const char* saveDirectory, struct ListedGame* out, size_t max) {
 	static const char* const extensions[] = { "z64", "n64", "v64",
-#ifdef MAGN64_ZIP
+#ifdef ARMN64_ZIP
 		"zip",
 #endif
 		NULL };
@@ -170,7 +170,7 @@ static uint8_t* readWhole(const char* path, size_t* size) {
 	return data;
 }
 
-#ifdef MAGN64_ZIP
+#ifdef ARMN64_ZIP
 static uint32_t le32(const uint8_t* p) {
 	return (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
 }
@@ -236,7 +236,7 @@ void* gameRead(const char* path, size_t* size) {
 	char file[GAME_PATH];
 	gameFile(path, file, sizeof(file));
 	uint8_t* data = readWhole(file, size);
-#ifdef MAGN64_ZIP
+#ifdef ARMN64_ZIP
 	static const char* const zips[] = { "zip", NULL };
 	if (data && hasExtension(file, zips)) {
 		size_t const zipSize = *size;

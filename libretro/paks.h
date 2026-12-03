@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 // Controller Paks for the libretro core (paks.c): each port's pak is the game's own (kept in its save
-// file) or one of the shared cards (32 KiB .mpk files in saves/magN64/ControllerPak, carried from game
+// file) or one of the shared cards (32 KiB .mpk files in saves/armN64/ControllerPak, carried from game
 // to game like a real pak), and a manager screen for the notes on them.
 #pragma once
 
@@ -14,7 +14,7 @@
 
 enum { PAK_CARDS = 8 };
 
-// Where the shared cards are kept: dir/magN64/ControllerPak.
+// Where the shared cards are kept: dir/armN64/ControllerPak.
 void paksInit(const char* dir);
 // The game's own paks from the save file's four, and back.
 void paksImport(struct N64* n, const uint8_t* file);
