@@ -4,7 +4,7 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "gles.h"
 
-#ifdef ARMN64_VULKAN
+#ifdef MAGN64_VULKAN
 #include "vkgl.h"
 #endif
 
@@ -496,7 +496,7 @@ struct Gles* glesCreateContext(char* error, size_t errorSize) {
 	if (!g) {
 		return NULL;
 	}
-#ifdef ARMN64_VULKAN
+#ifdef MAGN64_VULKAN
 	if (vulkanContexts) {
 		g->vulkan = true;
 		g->ownsVulkan = !vkglActive();
@@ -516,7 +516,7 @@ struct Gles* glesCreateContext(char* error, size_t errorSize) {
 }
 
 bool glesOrderedReads(struct Gles* g) {
-#ifdef ARMN64_VULKAN
+#ifdef MAGN64_VULKAN
 	return g->vulkan && vkglOrdered();
 #else
 	(void) g;
@@ -525,7 +525,7 @@ bool glesOrderedReads(struct Gles* g) {
 }
 
 void* glesProc(struct Gles* g, const char* name) {
-#ifdef ARMN64_VULKAN
+#ifdef MAGN64_VULKAN
 	if (g->vulkan) {
 		return vkglProc(name);
 	}
@@ -556,7 +556,7 @@ void glesDestroy(struct Gles* g) {
 		return;
 	}
 	if (g->vulkan) {
-#ifdef ARMN64_VULKAN
+#ifdef MAGN64_VULKAN
 		if (g->ownsVulkan) {
 			vkglDestroy();
 		}

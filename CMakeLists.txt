@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.13)
-project(armN64 C)
+project(magN64 C)
 
 set(CMAKE_C_STANDARD 11)
 # The libretro core is a shared library built from the same emulator.
@@ -14,15 +14,15 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 
 	add_compile_options(-fno-tree-slp-vectorize)
 endif()
 # Off where the toolchain picks the CPU (a distribution's package for each device).
-option(ARMN64_TUNE "Build for x86-64-v2 or the Cortex-A55" ON)
+option(MAGN64_TUNE "Build for x86-64-v2 or the Cortex-A55" ON)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-	if(ARMN64_TUNE)
+	if(MAGN64_TUNE)
 		add_compile_options(-march=x86-64-v2)
 	endif()
 	set(JIT_SOURCES src/jit_x64.c src/rsp_jit.c src/rsp_jit_x64.c)
 	add_compile_definitions(N64_HAS_JIT)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND EXISTS ${CMAKE_SOURCE_DIR}/src/jit_a64.c)
-	if(ARMN64_TUNE)
+	if(MAGN64_TUNE)
 		add_compile_options(-march=armv8.2-a -mtune=cortex-a55)
 	endif()
 	set(JIT_SOURCES src/jit_a64.c src/rsp_jit.c src/rsp_jit_a64.c)
@@ -51,31 +51,31 @@ foreach(GLSL rdp_gpu vi_gpu)
 endforeach()
 target_include_directories(n64 PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/generated)
 find_package(Threads REQUIRED)
-# What the core shares with Armulators, copied into shared/ (tools/check-shared.sh compares): the
+# What the core shares with Magulators, copied into shared/ (tools/check-shared.sh compares): the
 # code generators, the libretro core's helpers, the Pak manager's font and the GL done with Vulkan.
 target_include_directories(n64 PRIVATE shared/emit)
 target_link_libraries(n64 m Threads::Threads ${CMAKE_DL_LIBS})
-# Vulkan: the GL renderer's GL done with Vulkan (Armulators' vkgl, in shared/vkgl), its shaders
-# compiled by glslang, built in from ARMN64_GLSLANG_DIR.
-option(ARMN64_VULKAN "Build the Vulkan renderer" ON)
-set(ARMN64_GLSLANG_DIR "${CMAKE_SOURCE_DIR}/deps/glslang" CACHE PATH "glslang's source")
-if(ARMN64_VULKAN AND EXISTS ${ARMN64_GLSLANG_DIR}/glslang/MachineIndependent/ShaderLang.cpp)
+# Vulkan: the GL renderer's GL done with Vulkan (Magulators' vkgl, in shared/vkgl), its shaders
+# compiled by glslang, built in from MAGN64_GLSLANG_DIR.
+option(MAGN64_VULKAN "Build the Vulkan renderer" ON)
+set(MAGN64_GLSLANG_DIR "${CMAKE_SOURCE_DIR}/deps/glslang" CACHE PATH "glslang's source")
+if(MAGN64_VULKAN AND EXISTS ${MAGN64_GLSLANG_DIR}/glslang/MachineIndependent/ShaderLang.cpp)
 	enable_language(CXX)
-	set(GLSLANG_DIR ${ARMN64_GLSLANG_DIR})
+	set(GLSLANG_DIR ${MAGN64_GLSLANG_DIR})
 	include(shared/vkgl/glslang.cmake)
 	target_sources(n64 PRIVATE shared/vkgl/vkgl.c)
-	set_source_files_properties(shared/vkgl/vkgl.c PROPERTIES COMPILE_DEFINITIONS VKGL_NAME="armN64")
+	set_source_files_properties(shared/vkgl/vkgl.c PROPERTIES COMPILE_DEFINITIONS VKGL_NAME="magN64")
 	target_include_directories(n64 PUBLIC shared/vkgl deps/vulkan/include)
-	target_compile_definitions(n64 PUBLIC ARMN64_VULKAN)
+	target_compile_definitions(n64 PUBLIC MAGN64_VULKAN)
 	target_link_libraries(n64 glslang)
-	set(ARMN64_LINKER_LANGUAGE CXX)
+	set(MAGN64_LINKER_LANGUAGE CXX)
 else()
-	set(ARMN64_LINKER_LANGUAGE C)
+	set(MAGN64_LINKER_LANGUAGE C)
 endif()
 
 add_executable(n64run tools/n64run.c)
 target_link_libraries(n64run n64)
-set_target_properties(n64run PROPERTIES LINKER_LANGUAGE ${ARMN64_LINKER_LANGUAGE})
+set_target_properties(n64run PROPERTIES LINKER_LANGUAGE ${MAGN64_LINKER_LANGUAGE})
 
 # The libretro core.
 # The Controller Pak manager's font (Inter, OFL) as a C array.
@@ -88,26 +88,26 @@ set(PAKS_INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shared
 
 # Games on top of a cheat cartridge read out of a .zip too, where zlib is there.
 find_package(ZLIB QUIET)
-add_library(armn64_libretro SHARED libretro/libretro.c libretro/vkpresent.c libretro/games.c shared/libretro/options.c shared/libretro/stick.c ${PAKS_SOURCES})
-target_include_directories(armn64_libretro PRIVATE ${PAKS_INCLUDES} shared/libretro)
-target_link_libraries(armn64_libretro n64)
+add_library(magn64_libretro SHARED libretro/libretro.c libretro/vkpresent.c libretro/games.c shared/libretro/options.c shared/libretro/stick.c ${PAKS_SOURCES})
+target_include_directories(magn64_libretro PRIVATE ${PAKS_INCLUDES} shared/libretro)
+target_link_libraries(magn64_libretro n64)
 if(ZLIB_FOUND)
-	set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS ARMN64_ZIP)
-	target_link_libraries(armn64_libretro ZLIB::ZLIB)
+	set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS MAGN64_ZIP)
+	target_link_libraries(magn64_libretro ZLIB::ZLIB)
 	set(GAMES_ZLIB ZLIB::ZLIB)
 endif()
-set_target_properties(armn64_libretro PROPERTIES PREFIX "" LINKER_LANGUAGE ${ARMN64_LINKER_LANGUAGE})
-target_link_options(armn64_libretro PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/shared/libretro/link.T -Wl,--no-undefined)
+set_target_properties(magn64_libretro PROPERTIES PREFIX "" LINKER_LANGUAGE ${MAGN64_LINKER_LANGUAGE})
+target_link_options(magn64_libretro PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/shared/libretro/link.T -Wl,--no-undefined)
 
-# armn64, the standalone app: Armulators' (armulators/app, the only part that needs the submodule)
+# magn64, the standalone app: Magulators' (magulators/app, the only part that needs the submodule)
 # with the core linked in, named by app.cmake, with its own rules from app/.
-option(ARMN64_APP "Build armn64, the standalone SDL2 app" OFF)
-if(ARMN64_APP)
-	add_subdirectory(armulators)
+option(MAGN64_APP "Build magn64, the standalone SDL2 app" OFF)
+if(MAGN64_APP)
+	add_subdirectory(magulators)
 	set(APP_VULKAN_ARGS)
-	if(ARMN64_LINKER_LANGUAGE STREQUAL "CXX")
+	if(MAGN64_LINKER_LANGUAGE STREQUAL "CXX")
 		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/vulkan/include)
 	endif()
-	armulators_app(armn64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
+	magulators_app(magn64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c libretro/vkpresent.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB} ${APP_VULKAN_ARGS})
 endif()

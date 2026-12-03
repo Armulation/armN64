@@ -27,23 +27,23 @@
 #include "ucodes.h"
 
 /* rsp hle internal state - internal usage only
- * armN64: only what the audio microcodes use. DRAM is the emulator's RDRAM (big-endian bytes, see
+ * magN64: only what the audio microcodes use. DRAM is the emulator's RDRAM (big-endian bytes, see
  * memory.h); DMEM is a copy of the RSP's, as host-order words like the rest of this code expects. */
 struct hle_t
 {
     unsigned char* dram;
     uint32_t dram_mask;
-    /* armN64: the machine's written-pages bytes (struct N64 dirtyPages) */
+    /* magN64: the machine's written-pages bytes (struct N64 dirtyPages) */
     unsigned char* dram_dirty;
     unsigned char* dmem;
 
     /* for user convenience, this will be passed to "external" functions */
     void* user_defined;
 
-    /* armN64: the task was left to the RSP (HleForwardTask) */
+    /* magN64: the task was left to the RSP (HleForwardTask) */
     int forwarded;
 
-    /* armN64: the run of DRAM bytes written last, told to the machine by hle_written */
+    /* magN64: the run of DRAM bytes written last, told to the machine by hle_written */
     uint32_t written_start, written_end;
 
     uint8_t dmem_buffer[0x1000];

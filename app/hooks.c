@@ -4,7 +4,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-// What armN64 adds to the shared app (app-hooks.h has what each hook is for).
+// What magN64 adds to the shared app (app-hooks.h has what each hook is for).
 
 #include "app-hooks.h"
 #include "rc_consoles.h"

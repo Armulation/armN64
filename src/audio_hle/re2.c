@@ -27,7 +27,7 @@
 #include "hle_internal.h"
 #include "memory.h"
 
-/* armN64: DRAM through the accessors in memory.h (big-endian bytes); a three-byte load into an
+/* magN64: DRAM through the accessors in memory.h (big-endian bytes); a three-byte load into an
  * int puts the first byte lowest, as mupen64plus's word-swapped DRAM did. */
 static int dram_r24(struct hle_t* hle, uint32_t address)
 {
