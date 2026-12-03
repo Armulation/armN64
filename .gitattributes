@@ -1,0 +1,2 @@
+# The .inc files are C (tables and instruction bodies included by the .c files).
+*.inc linguist-language=C
