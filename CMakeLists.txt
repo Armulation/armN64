@@ -87,17 +87,12 @@ set(PAKS_SOURCES libretro/paks.c)
 # (stb_truetype.h from Arqulators' app)
 set(PAKS_INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/app)
 
-# Games on top of a cheat cartridge read out of a .zip too, where zlib is there.
-find_package(ZLIB QUIET)
+# Games on top of a cheat cartridge read out of a .zip too, with Arqulators' zlib.
 add_library(arq_n64_libretro SHARED libretro/libretro.c libretro/games.c ${PAKS_SOURCES})
 target_include_directories(arq_n64_libretro PRIVATE ${PAKS_INCLUDES})
-target_link_libraries(arq_n64_libretro n64 arqulators-libretro)
+target_link_libraries(arq_n64_libretro n64 arqulators-libretro ZLIB::ZLIB)
 add_dependencies(arq_n64_libretro arq_n64-paks-font)
-if(ZLIB_FOUND)
-	set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS ARQ_N64_ZIP)
-	target_link_libraries(arq_n64_libretro ZLIB::ZLIB)
-	set(GAMES_ZLIB ZLIB::ZLIB)
-endif()
+set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS ARQ_N64_ZIP)
 set_target_properties(arq_n64_libretro PROPERTIES PREFIX "" LINKER_LANGUAGE ${ARQ_N64_LINKER_LANGUAGE})
 target_link_options(arq_n64_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
 
@@ -110,6 +105,6 @@ if(ARQ_N64_APP)
 		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
 	endif()
 	arqulators_app(arq_n64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB} ${APP_VULKAN_ARGS})
+		SOURCES libretro/libretro.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ZLIB::ZLIB ${APP_VULKAN_ARGS})
 	add_dependencies(arq_n64-app arq_n64-paks-font)
 endif()
