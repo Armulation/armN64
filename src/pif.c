@@ -3,20 +3,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "n64.h"
+#include "crc32.h"
 
 #include <stdlib.h>
 #include <string.h>
-
-static uint32_t crc32(const uint8_t* data, size_t size) {
-	uint32_t crc = ~0u;
-	for (size_t i = 0; i < size; ++i) {
-		crc ^= data[i];
-		for (int b = 0; b < 8; ++b) {
-			crc = crc >> 1 ^ (0xEDB88320u & -(crc & 1));
-		}
-	}
-	return ~crc;
-}
 
 // The lockout chip is identified by the boot code it pairs with; its seed goes to the boot code.
 static const struct {
@@ -46,7 +36,7 @@ void pifBoot(struct N64* n) {
 		view[i] = (uint8_t) (h >> 8), view[i + 1] = (uint8_t) h;
 	}
 	const uint8_t* boot = disk ? n->dd.ipl : view ? view : n->rom;
-	uint32_t crc = n->romSize >= 0x1000 ? crc32(n->rom + 0x40, 0x1000 - 0x40) : 0;
+	uint32_t crc = n->romSize >= 0x1000 ? arqCrc32(n->rom + 0x40, 0x1000 - 0x40) : 0;
 	uint8_t seed = 0x3F;
 	n->cic = 6102;
 	for (size_t i = 0; i < sizeof(cics) / sizeof(*cics); ++i) {

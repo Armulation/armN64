@@ -42,17 +42,16 @@ set_source_files_properties(src/audio_hle/alist.c src/audio_hle/alist_audio.c sr
 	PROPERTIES COMPILE_OPTIONS -fno-strict-aliasing)
 target_include_directories(n64 PUBLIC src)
 find_package(Threads REQUIRED)
-# What the core shares with Arqulators, copied into shared/ (tools/check-shared.sh compares): the
-# code generators, the libretro core's helpers and the Pak manager's font.
-target_include_directories(n64 PRIVATE shared/emit)
-target_link_libraries(n64 m Threads::Threads ${CMAKE_DL_LIBS})
-# The GPU renderer (src/glr.c) draws through Arqulators' gfx, on Vulkan or GL. gfx comes from the
-# arqulators submodule (arqulators/cmake/gfx.cmake; run git submodule update --init). The renderer's
-# shaders are compiled to SPIR-V during the build, and to GLSL for GL. gfx needs C++ for AMD's Vulkan
-# Memory Allocator.
-if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/cmake/gfx.cmake)
-	message(FATAL_ERROR "The GPU renderer takes gfx from the arqulators submodule: git submodule update --init")
+# Arqulators, from the arqulators submodule (git submodule update --init): the code generators, the CRC-32,
+# the libretro core's helpers, the Pak manager's font, gfx and the app.
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/CMakeLists.txt)
+	message(FATAL_ERROR "arqN64 builds with the arqulators submodule: git submodule update --init")
 endif()
+add_subdirectory(arqulators)
+target_link_libraries(n64 arqulators-emit arqulators-common m Threads::Threads ${CMAKE_DL_LIBS})
+# The GPU renderer (src/glr.c) draws through Arqulators' gfx, on Vulkan or GL (arqulators/cmake/gfx.cmake).
+# The renderer's shaders are compiled to SPIR-V during the build, and to GLSL for GL. gfx needs C++ for
+# AMD's Vulkan Memory Allocator.
 enable_language(CXX)
 include(arqulators/cmake/gfx.cmake)
 arqulators_gfx()
@@ -79,19 +78,20 @@ set_target_properties(n64run PROPERTIES LINKER_LANGUAGE ${ARQ_N64_LINKER_LANGUAG
 # The Controller Pak manager's font (Inter, OFL) as a C array. The core and the app both compile
 # paks.c, so the file is made by a target of its own that both wait for: listed in both, it would be
 # written twice at once in a parallel make.
-set(PAKS_FONT ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/Inter-Medium.otf)
+set(PAKS_FONT ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/app/fonts/Inter-Medium.otf)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc
-	COMMAND ${CMAKE_COMMAND} -DFONTS=${PAKS_FONT} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc -P ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/embed.cmake
-	DEPENDS ${PAKS_FONT} ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/embed.cmake VERBATIM)
+	COMMAND ${CMAKE_COMMAND} -DFONTS=${PAKS_FONT} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc -P ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/app/fonts/embed.cmake
+	DEPENDS ${PAKS_FONT} ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/app/fonts/embed.cmake VERBATIM)
 add_custom_target(arq_n64-paks-font DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc)
 set(PAKS_SOURCES libretro/paks.c)
-set(PAKS_INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+# (stb_truetype.h from Arqulators' app)
+set(PAKS_INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/app)
 
 # Games on top of a cheat cartridge read out of a .zip too, where zlib is there.
 find_package(ZLIB QUIET)
-add_library(arq_n64_libretro SHARED libretro/libretro.c libretro/games.c shared/libretro/options.c shared/libretro/stick.c ${PAKS_SOURCES})
-target_include_directories(arq_n64_libretro PRIVATE ${PAKS_INCLUDES} shared/libretro)
-target_link_libraries(arq_n64_libretro n64)
+add_library(arq_n64_libretro SHARED libretro/libretro.c libretro/games.c ${PAKS_SOURCES})
+target_include_directories(arq_n64_libretro PRIVATE ${PAKS_INCLUDES})
+target_link_libraries(arq_n64_libretro n64 arqulators-libretro)
 add_dependencies(arq_n64_libretro arq_n64-paks-font)
 if(ZLIB_FOUND)
 	set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS ARQ_N64_ZIP)
@@ -99,13 +99,12 @@ if(ZLIB_FOUND)
 	set(GAMES_ZLIB ZLIB::ZLIB)
 endif()
 set_target_properties(arq_n64_libretro PROPERTIES PREFIX "" LINKER_LANGUAGE ${ARQ_N64_LINKER_LANGUAGE})
-target_link_options(arq_n64_libretro PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/shared/libretro/link.T -Wl,--no-undefined)
+target_link_options(arq_n64_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
 
-# arq_n64, the standalone app: Arqulators' (arqulators/app, the only part that needs the submodule)
-# with the core linked in, named by app.cmake, with its own rules from app/.
+# arq_n64, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake,
+# with its own rules from app/.
 option(ARQ_N64_APP "Build arq_n64, the standalone SDL2 app" OFF)
 if(ARQ_N64_APP)
-	add_subdirectory(arqulators)
 	set(APP_VULKAN_ARGS)
 	if(ARQ_N64_LINKER_LANGUAGE STREQUAL "CXX")
 		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)

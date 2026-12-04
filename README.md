@@ -312,7 +312,7 @@ Code taken from other projects, each under its own license (see License):
 - **mupen64plus-rsp-hle** (GPL-2.0-or-later): the audio HLE, in `src/audio_hle/`.
 - **ares**, as forked by Nekokabu (ares team, Near et al, ISC): the RDP's command times
   (`src/rdp_timing.h`) and the model around them.
-- **Inter** (The Inter Project Authors, OFL-1.1): the Controller Pak Manager's font, in `shared/`.
+- **Inter** (The Inter Project Authors, OFL-1.1): the Controller Pak Manager's font, Arqulators' (`arqulators/app/fonts`).
 - **glslang** (Khronos Group and contributors, BSD-3-Clause and others,
   `arqulators/deps/glslang/LICENSE.txt`): compiles the Vulkan renderer's shaders, the parts the build
   uses of 16.5.0, from the `arqulators` submodule. Its two Apache-2.0 SPIR-V headers are replaced by
