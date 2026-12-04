@@ -127,7 +127,9 @@ void glrQueueClear(struct N64*);
 void glrSync(struct N64*);
 void glrStateLoaded(struct Glr*);
 void glrStateReplaced(struct Glr*);
-bool glrRead(struct N64*, unsigned framebuffer, int x, int y, int w, int h, uint32_t* out);
+// Reads w by h pixels at x, y (in the RDP's resolution) from a picture glrPicture returned, at the scale
+// it was drawn at, row 0 first. Used by tests.
+bool glrRead(struct N64*, struct GfxTexture* picture, int x, int y, int w, int h, uint32_t* out);
 // Whether the VI's framebuffer (origin) is one the GPU draws: then the picture is the GPU's,
 // without bringing it back (a frontend shows that texture).
 // A texture rectangle's pixels (inclusive, scissored) and the corner its coordinates start at.
@@ -145,9 +147,14 @@ void glrWritten(struct N64*, uint32_t addr, uint32_t len);
 // RDRAM about to be read or written by the CPU or a DMA: the targets that drew there give their rows
 // back, alone (and a write's rows load again).
 void glrTouched(struct N64*, uint32_t addr, uint32_t len, bool write);
-// FLE, once a field: the GPU's pixels the CPU read copied back to RDRAM a field late, without waiting.
+// Called once a field. With FLE, the GPU's pixels that the CPU read are copied back to RDRAM a field
+// late, without waiting. Then the field's work goes to the GPU, ending gfx's turn (its host's frame, or a
+// flush).
 void glrField(struct N64*);
-unsigned glrPicture(struct N64*, uint32_t origin, uint32_t stride, int size, int width, bool gamma, int* rows, int* x, int* y);
+// Returns the texture holding the VI's picture at origin where the GPU drew it (a gfx texture, row 0
+// first), and sets where the picture starts in it and how many rows it has. Returns NULL when RDRAM has
+// the picture.
+struct GfxTexture* glrPicture(struct N64*, uint32_t origin, uint32_t stride, int size, int width, bool gamma, int* rows, int* x, int* y);
 // The RDP's own drawing of a primitive, into RDRAM.
 void rdpDrawSoftware(struct N64*, struct RDP*, const uint64_t* w, int op);
 // Whether the combiner reads a texel in either cycle: a triangle without texture coefficients still
@@ -156,6 +163,10 @@ bool rdpTexelsUsed(const struct RDP*);
 // What the last pixel a primitive draws leaves for the next one's COMBINED input (lastCombined),
 // for a primitive another renderer draws.
 void rdpLastCombined(struct N64*, struct RDP*, const uint64_t* w, int op);
+// The depth slope (dzpix) a triangle's pixels carry, and a slope's 4-bit encoding. The depth image keeps
+// that encoding, and the blender's shifts for memory alpha compare against it.
+int rdpTriangleDz(const uint64_t* w, int op);
+int rdpDzEncode(int dz);
 // The depth image's depth at a pixel, 0 to 1.
 float rdpDepthAt(struct N64*, struct RDP*, int x, int y);
 // The same in the depth image at zAddr, width pixels a row.

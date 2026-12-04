@@ -6,7 +6,7 @@
 #define _GNU_SOURCE
 #include "n64.h"
 #include "rdp.h"
-#include "gles.h"
+#include "gfx-host.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,11 +113,10 @@ static uint8_t* readFile(const char* path, size_t* size) {
 // N64HISHOT=path: the GPU's picture at its scale, from n64PictureStart (N64_GPU_SCALE).
 static void writeGpuPicture(struct N64* n, const char* path) {
 	int w, h;
-	unsigned buffer;
-	if (!n64PictureStart(n, &w, &h) || !(buffer = n64PictureBuffer(n)) || !w || !h) {
+	if (!n64PictureStart(n, &w, &h) || !n64PictureTexture(n) || !w || !h) {
 		return;
 	}
-	const uint32_t* px = glesMap(n->pictureGles, n->pictureBinding, 0, (size_t) w * h * 4);
+	const uint32_t* px = n64PictureRead(n, w, h);
 	FILE* out = px ? fopen(path, "wb") : NULL;
 	if (out) {
 		fprintf(out, "P6\n%d %d\n255\n", w, h);
@@ -126,9 +125,6 @@ static void writeGpuPicture(struct N64* n, const char* path) {
 			fwrite(c, 1, 3, out);
 		}
 		fclose(out);
-	}
-	if (px) {
-		glesUnmap(n->pictureGles, n->pictureBinding);
 	}
 }
 
@@ -211,6 +207,20 @@ int main(int argc, char** argv) {
 	size_t size;
 	uint8_t* data = readFile(argv[1], &size);
 	struct N64* n = n64Create();
+	// The device for the GPU renderer, the GPU RDP and the GPU VI (N64_RDP_GL, N64_RDP_GPU, N64_VI_GPU).
+	// It's gfx on n64run's own EGL context with no window or, with "vk" for any of them, on n64run's own
+	// Vulkan device. N64RUN_VALIDATION=1 turns on the validation layer and counts its errors.
+	// N64RUN_SHADER_CACHE=dir keeps programs and pipelines there.
+	const char* rdpGl = getenv("N64_RDP_GL");
+	const char* rdpGpu = getenv("N64_RDP_GPU");
+	const char* viGpu = getenv("N64_VI_GPU");
+	bool const vulkan = (rdpGl && rdpGl[0] == 'v') || (rdpGpu && rdpGpu[0] == 'v') || (viGpu && viGpu[0] == 'v');
+	static struct GfxOwnHost host;
+	host = (struct GfxOwnHost) { .vulkan = vulkan, .application = "n64run", .cacheDirectory = getenv("N64RUN_SHADER_CACHE"),
+		                         .validation = getenv("N64RUN_VALIDATION") && strcmp(getenv("N64RUN_VALIDATION"), "0") };
+	if (n) {
+		n->glrHost = gfxOwnHost(&host);
+	}
 	// 64DD: N64DDIPL=the IPL ROM. A .ndd game boots from it; N64DDDISK=disk adds one to a cartridge.
 	const char* iplPath = getenv("N64DDIPL");
 	const char* diskPath = getenv("N64DDDISK");
@@ -349,6 +359,14 @@ int main(int argc, char** argv) {
 	void* state = NULL;
 	bool again = false;
 	uint64_t firstHash = 0;
+	double longestMs = 0;
+	int longestField = 0;
+	// Make the renderers before the first field, as the core does once the frontend's context is there,
+	// so their programs compile while the game boots. N64RUN_LATE=1 makes them at the first commands, as
+	// before.
+	if (!getenv("N64RUN_LATE")) {
+		rdpStartRenderers(n);
+	}
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (int f = 0; f < fields; ++f) {
 		if (f == stateAt && !again) {
@@ -410,7 +428,16 @@ int main(int argc, char** argv) {
 			cheatsSet(&cheats, 0, true, getenv("N64CHEAT"));
 		}
 		cheatsApply(n, &cheats);
+		// Track the longest field and report it at the end. It shows stalls such as a program compiled
+		// where it's first drawn.
+		struct timespec fieldFrom, fieldTo;
+		clock_gettime(CLOCK_MONOTONIC, &fieldFrom);
 		n64RunField(n);
+		clock_gettime(CLOCK_MONOTONIC, &fieldTo);
+		double const fieldMs = (fieldTo.tv_sec - fieldFrom.tv_sec) * 1e3 + (fieldTo.tv_nsec - fieldFrom.tv_nsec) / 1e6;
+		if (fieldMs > longestMs) {
+			longestMs = fieldMs, longestField = f;
+		}
 		if (rdpDumping) {
 			rdpDumpWords((uint32_t[]) { 4 }, 1);
 		}
@@ -455,10 +482,11 @@ int main(int argc, char** argv) {
 			struct timespec a, b;
 			int pw, ph;
 			clock_gettime(CLOCK_MONOTONIC, &a);
-			// As the core takes it: from the GL renderer's framebuffer when the GPU drew it last.
-			unsigned framebuffer;
+			// Take the picture the way the core does: from the GPU renderer's texture when the GPU drew it
+			// last.
+			struct GfxTexture* picture;
 			int px, py;
-			if (!n64GlPicture(n, &framebuffer, &px, &py, &pw, &ph) && !n64PictureStart(n, &pw, &ph)) {
+			if (!n64GlPicture(n, &picture, &px, &py, &pw, &ph) && !n64PictureStart(n, &pw, &ph)) {
 				n64Picture(n, frame, &pw, &ph);
 			}
 			clock_gettime(CLOCK_MONOTONIC, &b);
@@ -524,8 +552,8 @@ int main(int argc, char** argv) {
 		sampleWrite(getenv("N64SAMPLE"));
 	}
 	double secs = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-	printf("%d fields in %.2f s (%.1fx real time), pc %08x\n", fields, secs, fields / 60.0 / secs,
-	       (uint32_t) n->cpu.pc);
+	printf("%d fields in %.2f s (%.1fx real time), pc %08x; the longest field %.1f ms (%d)\n", fields, secs, fields / 60.0 / secs,
+	       (uint32_t) n->cpu.pc, longestMs, longestField);
 	if (getenv("N64PROF")) {
 		struct timespec mc;
 		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mc);
@@ -571,14 +599,14 @@ int main(int argc, char** argv) {
 			printf("r%-2d %016llx%s", i, (unsigned long long) c->gpr[i], i % 4 == 3 ? "\n" : "  ");
 		}
 	}
-	// N64GLSHOT=path: the GL renderer's picture as it drew it (at N64_GL_SCALE), as a PPM.
-	unsigned glFramebuffer;
+	// N64GLSHOT=path: saves the GPU renderer's picture as it drew it (at N64_GL_SCALE) as a PPM.
+	struct GfxTexture* glPicture;
 	int gx, gy, gw, gh;
-	if (getenv("N64GLSHOT") && n64GlPicture(n, &glFramebuffer, &gx, &gy, &gw, &gh)) {
+	if (getenv("N64GLSHOT") && n64GlPicture(n, &glPicture, &gx, &gy, &gw, &gh)) {
 		int k = n->glrScale;
 		uint32_t* image = malloc((size_t) gw * gh * k * k * 4);
 		FILE* f = fopen(getenv("N64GLSHOT"), "wb");
-		if (image && f && glrRead(n, glFramebuffer, gx, gy, gw, gh, image)) {
+		if (image && f && glrRead(n, glPicture, gx, gy, gw, gh, image)) {
 			fprintf(f, "P6\n%d %d\n255\n", gw * k, gh * k);
 			for (int y = 0; y < gh * k; ++y) {
 				for (int x = 0; x < gw * k; ++x) {
@@ -646,13 +674,23 @@ int main(int argc, char** argv) {
 		}
 		free(out);
 	}
+	// N64RAMDUMP=path: dumps RDRAM as the CPU sees it, with its dirty D-cache lines (kept in lle) on top.
 	if (getenv("N64RAMDUMP")) {
 		rdpWait(n);
-		FILE* f = fopen(getenv("N64RAMDUMP"), "wb");
+		uint8_t* ram = malloc(RDRAM_SIZE);
+		FILE* f = ram ? fopen(getenv("N64RAMDUMP"), "wb") : NULL;
 		if (f) {
-			fwrite(n->rdram, 1, RDRAM_SIZE, f);
+			memcpy(ram, n->rdram, RDRAM_SIZE);
+			for (int i = 0; !n->compat && !n->fast && i < 512; ++i) {
+				uint32_t const at = n->cpu.dcacheTag[i];
+				if (at != DCACHE_NONE && n->cpu.dcacheDirty[i] && at + 16 <= RDRAM_SIZE) {
+					memcpy(ram + at, n->cpu.dcacheData[i], 16);
+				}
+			}
+			fwrite(ram, 1, RDRAM_SIZE, f);
 			fclose(f);
 		}
+		free(ram);
 	}
 	if (argc > 3) {
 		writePicture(n, argv[3]);

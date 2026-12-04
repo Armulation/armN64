@@ -18,9 +18,6 @@ libretro/stick.c libretro/stick.c
 libretro/stick.h libretro/stick.h
 emit/a64/emit.h emit/a64/emit.h
 emit/x64/emit.h emit/x64/emit.h
-vkgl/vkgl.c vkgl/vkgl.c
-vkgl/vkgl.h vkgl/vkgl.h
-vkgl/glslang.cmake vkgl/glslang.cmake
 stb_truetype.h app/stb_truetype.h
 fonts/Inter-Medium.otf app/fonts/Inter-Medium.otf
 fonts/embed.cmake app/fonts/embed.cmake

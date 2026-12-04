@@ -73,6 +73,7 @@ effect while the game runs, the Expansion Pak's when the game restarts.
 | GL Renderer | Texture Filtering | Console, Smooth, Sharp |
 | | Anti-Aliasing | Off, 2x, 4x, 8x |
 | | Seal Edges | Off, On |
+| | Edge Coverage | Auto (Native only), On, Off |
 | | Shader Accuracy | Accurate, Fast |
 | | Framebuffer Effects | Exact, Fast |
 | | Shader Precompile | On, Off |
@@ -173,8 +174,12 @@ delete, export, import and format the paks' notes; B closes it.
 
 ## Building
 
+    git submodule update --init
     cmake -S . -B build -G Ninja
     ninja -C build arq_n64_libretro
+
+The Vulkan renderer takes Vulkan's headers and glslang from the `arqulators` submodule; without it,
+`-DARQ_N64_VULKAN=OFF` builds the core with the GL and CPU renderers only.
 
 This makes `arq_n64_libretro.so`; `libretro/arq_n64_libretro.info` goes in RetroArch's info directory.
 The recompilers have backends for x86-64 and AArch64; other CPUs run the interpreters. Each release
@@ -234,7 +239,7 @@ follows ROCKNIX's other standalone emulators' folders.
 - **Test ROMs:** `docs/test-results.md` has the suites and their results: Dillon's CPU tests (26 of
   26), the CPU timing ROM, Peter Lemon's suites against his expected screenshots, and a collection
   of homebrew and public-domain test programs, all compared with parallel-n64 using the cxd4 RSP and
-  the Angrylion RDP.
+  the Angrylion RDP; and snapper64's RDP tests against pictures from a real N64 (`tools/snapper64.py`).
 - **Games:** all of my games are run and checked: the recompilers against the interpreters, the ARM
   builds against the x86-64 ones, the GPU renderer against the CPU one, and the pictures against
   the accurate references (ares, and parallel-n64 with cxd4 and Angrylion).
@@ -286,6 +291,15 @@ others (see `tools/n64run.c`):
 | `N64AUDIODUMP=<file>` | The sound as 16-bit stereo samples |
 | `N64SHOTS=<prefix>` with `N64SHOTFIELDS` or `N64SHOTEVERY` | Pictures at chosen fields |
 | `N64_PERFMAP=1` | Compiled blocks named in `/tmp/perf-<pid>.map` for `perf` |
+| `N64ISVIEWER=1`, `N64RAMDUMP=<file>` | A test ROM's IS-Viewer text on stdout; RDRAM as the CPU reads it after the run |
+
+`tools/snapper64.py` runs HailToDodongo's snapper64 (MIT), an RDP test ROM whose tests compare what
+the RDP drew, colour and coverage, with pictures taken on a real N64. It runs the ROM under `n64run`
+once per renderer (the CPU renderer, the GPU renderer on GL and on Vulkan, with and without
+framebuffer fetch, at each accuracy) and prints every test group's passes, and the tests that fail
+there and not on the CPU renderer. The ROM isn't in the repository: `--fetch` downloads the release
+into `~/.cache/arqN64` and checks its sha256. `--json` keeps the results, and `--baseline` exits with
+1 when a test that passed in such a file fails.
 
 ## Credits
 
@@ -299,15 +313,16 @@ Code taken from other projects, each under its own license (see License):
 - **ares**, as forked by Nekokabu (ares team, Near et al, ISC): the RDP's command times
   (`src/rdp_timing.h`) and the model around them.
 - **Inter** (The Inter Project Authors, OFL-1.1): the Controller Pak Manager's font, in `shared/`.
-- **glslang** (Khronos Group and contributors, BSD-3-Clause and others, `deps/glslang/LICENSE.txt`):
-  compiles the Vulkan renderer's shaders, the parts the build uses of 16.5.0 in `deps/glslang/`.
-  Its two Apache-2.0 SPIR-V headers are replaced by arqN64's own `hex_float.h`.
-- **Vulkan headers** (Khronos Group, Apache-2.0 OR MIT), in `deps/vulkan/`, and RetroArch's
-  `libretro_vulkan.h` (MIT).
+- **glslang** (Khronos Group and contributors, BSD-3-Clause and others,
+  `arqulators/deps/glslang/LICENSE.txt`): compiles the Vulkan renderer's shaders, the parts the build
+  uses of 16.5.0, from the `arqulators` submodule. Its two Apache-2.0 SPIR-V headers are replaced by
+  arqN64's own `hex_float.h`.
+- **Vulkan headers** (Khronos Group, Apache-2.0 OR MIT), in `arqulators/deps/vulkan/`, and
+  RetroArch's `libretro_vulkan.h` (MIT), in `arqulators/libretro/vulkan/`.
 
 Read for how the hardware behaves, without code taken: **Angrylion's RDP**, the **cxd4** RSP and
 **n64brew**; the cheat cartridges' logic chip from **RWeick's and Jhynjhiruu's LZ9FC17
-reconstruction** (REF1329-N64-Gameshark-Clone) and **Parasyte**'s register notes. Test ROMs: Dillon's n64-tests, pdrome's timing ROM, Peter Lemon's suites, and homebrew
+reconstruction** (REF1329-N64-Gameshark-Clone) and **Parasyte**'s register notes. Test ROMs: Dillon's n64-tests, pdrome's timing ROM, Peter Lemon's suites, HailToDodongo's snapper64, and homebrew
 by rasky, meeq and others.
 
 ## AI assistance

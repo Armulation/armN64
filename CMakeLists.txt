@@ -13,8 +13,10 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -ffp-contract=off -fno-m
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 11)
 	add_compile_options(-fno-tree-slp-vectorize)
 endif()
-# Off where the toolchain picks the CPU (a distribution's package for each device).
-option(ARQ_N64_TUNE "Build for x86-64-v2 or the Cortex-A55" ON)
+# Turn this off when the toolchain picks the CPU (a distribution's package for each device). ARM builds
+# target ARMv8.0 because many handheld CPUs lack the ARMv8.1 atomics; GCC's outline atomics still use
+# them on CPUs that have them.
+option(ARQ_N64_TUNE "Build for x86-64-v2, or ARMv8.0 tuned for the Cortex-A55" ON)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 	if(ARQ_N64_TUNE)
 		add_compile_options(-march=x86-64-v2)
@@ -23,7 +25,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
 	add_compile_definitions(N64_HAS_JIT)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND EXISTS ${CMAKE_SOURCE_DIR}/src/jit_a64.c)
 	if(ARQ_N64_TUNE)
-		add_compile_options(-march=armv8.2-a -mtune=cortex-a55)
+		add_compile_options(-march=armv8-a -mtune=cortex-a55)
 	endif()
 	set(JIT_SOURCES src/jit_a64.c src/rsp_jit.c src/rsp_jit_a64.c)
 	add_compile_definitions(N64_HAS_JIT)
@@ -38,59 +40,59 @@ add_library(n64 STATIC src/n64.c src/blocks.c ${JIT_SOURCES} src/cpu.c src/fpu.c
 set_source_files_properties(src/audio_hle/alist.c src/audio_hle/alist_audio.c src/audio_hle/alist_naudio.c src/audio_hle/alist_nead.c
 	src/audio_hle/audio.c src/audio_hle/memory.c src/audio_hle/mp3.c src/audio_hle/musyx.c src/audio_hle/re2.c src/audio_hle/hvqm.c src/audio_hle/audio_hle.c
 	PROPERTIES COMPILE_OPTIONS -fno-strict-aliasing)
-# The GPU shaders (RDP and VI), as C strings.
-foreach(GLSL rdp_gpu vi_gpu)
-	set(GLSL_FILE ${CMAKE_SOURCE_DIR}/src/${GLSL}.glsl)
-	set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${GLSL_FILE})
-	file(READ ${GLSL_FILE} SHADER)
-	string(REPLACE "\\" "\\\\" SHADER "${SHADER}")
-	string(REPLACE "\"" "\\\"" SHADER "${SHADER}")
-	string(REPLACE "\n" "\\n\"\n\"" SHADER "${SHADER}")
-	string(REGEX REPLACE "_gpu$" "GpuSource" NAME ${GLSL})
-	file(WRITE ${CMAKE_BINARY_DIR}/generated/${GLSL}_glsl.h "static const char ${NAME}[] =\n\"${SHADER}\";\n")
-endforeach()
-target_include_directories(n64 PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/generated)
+target_include_directories(n64 PUBLIC src)
 find_package(Threads REQUIRED)
 # What the core shares with Arqulators, copied into shared/ (tools/check-shared.sh compares): the
-# code generators, the libretro core's helpers, the Pak manager's font and the GL done with Vulkan.
+# code generators, the libretro core's helpers and the Pak manager's font.
 target_include_directories(n64 PRIVATE shared/emit)
 target_link_libraries(n64 m Threads::Threads ${CMAKE_DL_LIBS})
-# Vulkan: the GL renderer's GL done with Vulkan (Arqulators' vkgl, in shared/vkgl), its shaders
-# compiled by glslang, built in from ARQ_N64_GLSLANG_DIR.
-option(ARQ_N64_VULKAN "Build the Vulkan renderer" ON)
-set(ARQ_N64_GLSLANG_DIR "${CMAKE_SOURCE_DIR}/deps/glslang" CACHE PATH "glslang's source")
-if(ARQ_N64_VULKAN AND EXISTS ${ARQ_N64_GLSLANG_DIR}/glslang/MachineIndependent/ShaderLang.cpp)
-	enable_language(CXX)
-	set(GLSLANG_DIR ${ARQ_N64_GLSLANG_DIR})
-	include(shared/vkgl/glslang.cmake)
-	target_sources(n64 PRIVATE shared/vkgl/vkgl.c)
-	set_source_files_properties(shared/vkgl/vkgl.c PROPERTIES COMPILE_DEFINITIONS VKGL_NAME="arqN64")
-	target_include_directories(n64 PUBLIC shared/vkgl deps/vulkan/include)
-	target_compile_definitions(n64 PUBLIC ARQ_N64_VULKAN)
-	target_link_libraries(n64 glslang)
-	set(ARQ_N64_LINKER_LANGUAGE CXX)
-else()
-	set(ARQ_N64_LINKER_LANGUAGE C)
+# The GPU renderer (src/glr.c) draws through Arqulators' gfx, on Vulkan or GL. gfx comes from the
+# arqulators submodule (arqulators/cmake/gfx.cmake; run git submodule update --init). The renderer's
+# shaders are compiled to SPIR-V during the build, and to GLSL for GL. gfx needs C++ for AMD's Vulkan
+# Memory Allocator.
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/cmake/gfx.cmake)
+	message(FATAL_ERROR "The GPU renderer takes gfx from the arqulators submodule: git submodule update --init")
 endif()
+enable_language(CXX)
+include(arqulators/cmake/gfx.cmake)
+arqulators_gfx()
+arqulators_spirv(n64 src/shaders/draw.vert src/shaders/draw.frag src/shaders/blit.vert src/shaders/blit.frag src/shaders/depth.frag)
+# Compute shaders for the GPU RDP (rdp.c) and the GPU VI (n64.c).
+arqulators_spirv(n64 src/shaders/rdp.comp src/shaders/vi.comp src/shaders/gather.comp src/shaders/apply.comp src/shaders/hifill.comp)
+# More draw.frag variants: one that writes the primitive's depth (DEPTH), one that reads the image where
+# it draws (FETCH), and one that does both.
+arqulators_spirv(n64 src/shaders/draw.frag DEFINES DEPTH PREFIX depth_)
+arqulators_spirv(n64 src/shaders/draw.vert DEFINES MARK PREFIX mark_)
+arqulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH PREFIX fetch_)
+arqulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH DEPTH PREFIX fetch_depth_)
+# A GPU RDP variant that reads and writes RDRAM and TMEM a byte or halfword at a time (8- and 16-bit
+# storage). Vulkan only.
+arqulators_spirv(n64 src/shaders/rdp.comp DEFINES SMALL_STORAGE PREFIX small_ VULKAN 1.1)
+target_link_libraries(n64 arqulators-gfx)
+set(ARQ_N64_LINKER_LANGUAGE CXX)
 
 add_executable(n64run tools/n64run.c)
 target_link_libraries(n64run n64)
 set_target_properties(n64run PROPERTIES LINKER_LANGUAGE ${ARQ_N64_LINKER_LANGUAGE})
 
 # The libretro core.
-# The Controller Pak manager's font (Inter, OFL) as a C array.
+# The Controller Pak manager's font (Inter, OFL) as a C array. The core and the app both compile
+# paks.c, so the file is made by a target of its own that both wait for: listed in both, it would be
+# written twice at once in a parallel make.
 set(PAKS_FONT ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/Inter-Medium.otf)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc
 	COMMAND ${CMAKE_COMMAND} -DFONTS=${PAKS_FONT} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc -P ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/embed.cmake
 	DEPENDS ${PAKS_FONT} ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/embed.cmake VERBATIM)
-set(PAKS_SOURCES libretro/paks.c ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc)
+add_custom_target(arq_n64-paks-font DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc)
+set(PAKS_SOURCES libretro/paks.c)
 set(PAKS_INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shared)
 
 # Games on top of a cheat cartridge read out of a .zip too, where zlib is there.
 find_package(ZLIB QUIET)
-add_library(arq_n64_libretro SHARED libretro/libretro.c libretro/vkpresent.c libretro/games.c shared/libretro/options.c shared/libretro/stick.c ${PAKS_SOURCES})
+add_library(arq_n64_libretro SHARED libretro/libretro.c libretro/games.c shared/libretro/options.c shared/libretro/stick.c ${PAKS_SOURCES})
 target_include_directories(arq_n64_libretro PRIVATE ${PAKS_INCLUDES} shared/libretro)
 target_link_libraries(arq_n64_libretro n64)
+add_dependencies(arq_n64_libretro arq_n64-paks-font)
 if(ZLIB_FOUND)
 	set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS ARQ_N64_ZIP)
 	target_link_libraries(arq_n64_libretro ZLIB::ZLIB)
@@ -106,8 +108,9 @@ if(ARQ_N64_APP)
 	add_subdirectory(arqulators)
 	set(APP_VULKAN_ARGS)
 	if(ARQ_N64_LINKER_LANGUAGE STREQUAL "CXX")
-		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/vulkan/include)
+		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
 	endif()
 	arqulators_app(arq_n64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c libretro/vkpresent.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB} ${APP_VULKAN_ARGS})
+		SOURCES libretro/libretro.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB} ${APP_VULKAN_ARGS})
+	add_dependencies(arq_n64-app arq_n64-paks-font)
 endif()

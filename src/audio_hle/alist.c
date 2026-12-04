@@ -25,6 +25,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "alist.h"
 #include "arithmetics.h"
@@ -92,6 +95,7 @@ static void sample_mix8(int16_t* dst, const int16_t* src, const int16_t* gains)
     memcpy(dst, out, sizeof(out));
 }
 
+#if !defined(__ARM_NEON)
 /* arqN64: eight samples added with saturation */
 static void sample_add8(int16_t* dst, const int16_t* src)
 {
@@ -104,6 +108,7 @@ static void sample_add8(int16_t* dst, const int16_t* src)
     }
     memcpy(dst, out, sizeof(out));
 }
+#endif
 
 static void alist_envmix_mix(size_t n, int16_t** dst, const int16_t* gains, int16_t src)
 {
@@ -209,6 +214,23 @@ void alist_save(struct hle_t* hle, uint16_t dmem, uint32_t address, uint16_t cou
 
 void alist_move(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count)
 {
+    /* arqN64: when both addresses sit at the same place in their words, move the bytes between the first
+     * and last whole words in one go. A word's bytes are reversed in alist_buffer, but whole words keep
+     * their places, so this gives the same result as the byte-by-byte copy. That holds unless the copy
+     * runs into what it already wrote (the destination starts after the source, inside it) or DMEM's end
+     * wraps it. */
+    if (((dmemo ^ dmemi) & 3) == 0 && dmemo + count <= 0x1000 && dmemi + count <= 0x1000 &&
+            !(dmemi < dmemo && dmemo < dmemi + count)) {
+        while (count != 0 && (dmemo & 3)) {
+            *alist_u8(hle, dmemo++) = *alist_u8(hle, dmemi++);
+            --count;
+        }
+        const uint16_t words = count & ~3;
+        memmove(hle->alist_buffer + dmemo, hle->alist_buffer + dmemi, words);
+        dmemo += words;
+        dmemi += words;
+        count -= words;
+    }
     while (count != 0) {
         *alist_u8(hle, dmemo++) = *alist_u8(hle, dmemi++);
         --count;
@@ -593,6 +615,36 @@ void alist_envmix_nead(
     const uint32_t x0 = (uint32_t)(int32_t)xors[0], x1 = (uint32_t)(int32_t)xors[1];
     const uint32_t x2 = (uint32_t)(int32_t)xors[2], x3 = (uint32_t)(int32_t)xors[3];
 
+#if defined(__ARM_NEON)
+    /* arqN64: the same eight samples at once. (s * e) >> 16 truncated to 16 bits is bits 16-31 of the
+     * product, which fits in a signed 32-bit value (|s| <= 32768, e <= 65535). The xors use only their low
+     * halves. The four mixes happen in the same order and saturate the same way. */
+    while (count != 0) {
+        const int16x8_t s = vld1q_s16(in);
+        const int32x4_t slo = vmovl_s16(vget_low_s16(s)), shi = vmovl_s16(vget_high_s16(s));
+#define ENV_GAIN(lo, hi, e, x) veorq_s16(vcombine_s16(vshrn_n_s32(vmulq_n_s32((lo), (int32_t)(e)), 16), \
+            vshrn_n_s32(vmulq_n_s32((hi), (int32_t)(e)), 16)), vdupq_n_s16((int16_t)(x)))
+        const int16x8_t l = ENV_GAIN(slo, shi, e0, x0), r = ENV_GAIN(slo, shi, e1, x1);
+        const int16x8_t l2 = ENV_GAIN(vmovl_s16(vget_low_s16(l)), vmovl_s16(vget_high_s16(l)), e2, x2);
+        const int16x8_t r2 = ENV_GAIN(vmovl_s16(vget_low_s16(r)), vmovl_s16(vget_high_s16(r)), e2, x3);
+#undef ENV_GAIN
+        vst1q_s16(dl, vqaddq_s16(vld1q_s16(dl), l));
+        vst1q_s16(dr, vqaddq_s16(vld1q_s16(dr), r));
+        vst1q_s16(wl, vqaddq_s16(vld1q_s16(wl), l2));
+        vst1q_s16(wr, vqaddq_s16(vld1q_s16(wr), r2));
+
+        e0 += env_steps[0];
+        e1 += env_steps[1];
+        e2 += env_steps[2];
+
+        dl += 8;
+        dr += 8;
+        wl += 8;
+        wr += 8;
+        in += 8;
+        count -= 8;
+    }
+#else
     while (count != 0) {
         size_t i;
         int16_t s[8], l[8], r[8], l2[8], r2[8];
@@ -621,6 +673,7 @@ void alist_envmix_nead(
         in += 8;
         count -= 8;
     }
+#endif
 
     env_values[0] = e0;
     env_values[1] = e1;
@@ -729,6 +782,49 @@ void alist_resample(
     else
         alist_resample_load(hle, address, ipos, &pitch_accu);
 
+#if defined(__ARM_NEON)
+    /* arqN64: four outputs at a time, when every sample read and written is inside alist_buffer (its
+     * 2048 halfwords, below sample()'s 0xfff wrap) and no output lands on an input. For each output, load
+     * the eight halfwords at its even position and pick its four samples in order. The pick depends on
+     * whether the position is odd or even, and swaps the halves of each word. Multiply them by the
+     * output's LUT row, and add up the four outputs' sums in one go. The saturating narrow matches
+     * clamp_s16(sum >> 15). */
+    if (count >= 4) {
+        uint32_t accu = pitch_accu, last = ipos, n;
+        for (n = 0; n < count; ++n) {
+            accu += pitch;
+            last += accu >> 16;
+            accu &= 0xffff;
+        }
+        /* last is the position after the last output, at or past every output's position. Each output uses
+         * the four samples from its position but loads eight. */
+        if (last + 8 <= 2048 && (uint32_t)opos + count <= 2048 &&
+                ((uint32_t)opos + count <= ipos || last + 4 <= opos)) {
+            static const uint8_t pick[2][16] = {
+                { 2, 3, 0, 1, 6, 7, 4, 5, 2, 3, 0, 1, 6, 7, 4, 5 },
+                { 0, 1, 6, 7, 4, 5, 10, 11, 0, 1, 6, 7, 4, 5, 10, 11 } };
+            const uint8x16_t picks[2] = { vld1q_u8(pick[0]), vld1q_u8(pick[1]) };
+            int16_t* const buf = (int16_t*)hle->alist_buffer;
+            while (count >= 4) {
+                int32x4_t p[4];
+                int16_t out[4];
+                for (n = 0; n < 4; ++n) {
+                    const uint8x16_t words = vreinterpretq_u8_s16(vld1q_s16(buf + (ipos & ~1u)));
+                    const int16x4_t in = vget_low_s16(vreinterpretq_s16_u8(vqtbl1q_u8(words, picks[ipos & 1])));
+                    p[n] = vmull_s16(in, vld1_s16(RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8)));
+                    pitch_accu += pitch;
+                    ipos += (pitch_accu >> 16);
+                    pitch_accu &= 0xffff;
+                }
+                vst1_s16(out, vqshrn_n_s32(vpaddq_s32(vpaddq_s32(p[0], p[1]), vpaddq_s32(p[2], p[3])), 15));
+                for (n = 0; n < 4; ++n)
+                    *sample(hle, opos++) = out[n];
+                count -= 4;
+            }
+        }
+    }
+#endif
+
     while (count != 0) {
         const int16_t* lut = RESAMPLE_LUT + ((pitch_accu & 0xfc00) >> 8);
 
@@ -779,12 +875,27 @@ static unsigned int adpcm_predict_frame_4bits(struct hle_t* hle,
     unsigned int i;
     unsigned int rshift = (scale < 12) ? 12 - scale : 0;
 
+#if defined(__ARM_NEON)
+    /* arqN64: all 16 nibbles at once. Each one moves to the top of a halfword and is shifted down
+     * arithmetically, high nibble first. */
+    uint8_t bytes[8];
+    for(i = 0; i < 8; ++i)
+        bytes[i] = *alist_u8(hle, dmemi++);
+    const uint8x8_t b = vld1_u8(bytes);
+    const int16x8_t down = vdupq_n_s16(-(int16_t)rshift);
+    const int16x8_t high = vshlq_s16(vreinterpretq_s16_u16(vshll_n_u8(vand_u8(b, vdup_n_u8(0xf0)), 8)), down);
+    const int16x8_t low = vshlq_s16(vreinterpretq_s16_u16(vshlq_n_u16(vmovl_u8(vand_u8(b, vdup_n_u8(0x0f))), 12)), down);
+    const int16x8x2_t pairs = vzipq_s16(high, low);
+    vst1q_s16(dst, pairs.val[0]);
+    vst1q_s16(dst + 8, pairs.val[1]);
+#else
     for(i = 0; i < 8; ++i) {
         uint8_t byte = *alist_u8(hle, dmemi++);
 
         *(dst++) = adpcm_predict_sample(byte, 0xf0,  8, rshift);
         *(dst++) = adpcm_predict_sample(byte, 0x0f, 12, rshift);
     }
+#endif
 
     return 8;
 }
@@ -847,6 +958,15 @@ void alist_adpcm(
         adpcm_compute_residuals(last_frame    , frame    , cb_entry, last_frame + 14, 8);
         adpcm_compute_residuals(last_frame + 8, frame + 8, cb_entry, last_frame + 6 , 8);
 
+#if defined(__ARM_NEON)
+        /* arqN64: store a word-aligned frame that doesn't wrap at DMEM's end in one go, swapping each
+         * word's halves. */
+        if (!(dmemo & 3) && dmemo <= 0x1000 - 32) {
+            vst1q_s16((int16_t*)(hle->alist_buffer + dmemo), vrev32q_s16(vld1q_s16(last_frame)));
+            vst1q_s16((int16_t*)(hle->alist_buffer + dmemo + 16), vrev32q_s16(vld1q_s16(last_frame + 8)));
+            dmemo += 32;
+        } else
+#endif
         for(i = 0; i < 16; ++i, dmemo += 2)
             *alist_s16(hle, dmemo) = last_frame[i];
 
@@ -888,6 +1008,34 @@ void alist_filter(
         dram_w16(hle, lut_address[1] + 2 * (x ^ 1), (uint16_t)v);
     }
 
+#if defined(__ARM_NEON)
+    /* arqN64: put the halfwords of each word in order, with X the eight samples before followed by the
+     * eight now, and T[k] = lutt6[k ^ 1]. Then output n is the sum of T[k] * X[n - k] for k from 0 to 7,
+     * and all eight outputs come at once from X shifted k lanes along. Their 32-bit sums wrap like the
+     * scalar ones, (v + 0x4000) >> 15 is truncated to 16 bits as it's stored, and the halves are swapped
+     * back. */
+    {
+        const int16x8_t taps = vrev32q_s16(vld1q_s16(lutt6));
+        const int32x4_t round = vdupq_n_s32(0x4000);
+        int16x8_t before = vrev32q_s16(vld1q_s16(in1));
+        for (x = 0; x < count; x += 16) {
+            const int16x8_t now = vrev32q_s16(vld1q_s16(in2));
+            int32x4_t lo = vmull_laneq_s16(vget_low_s16(now), taps, 0), hi = vmull_laneq_s16(vget_high_s16(now), taps, 0);
+#define FILTER_TAP(k) { \
+            const int16x8_t moved = vextq_s16(before, now, 8 - (k)); \
+            lo = vmlal_laneq_s16(lo, vget_low_s16(moved), taps, (k)); \
+            hi = vmlal_laneq_s16(hi, vget_high_s16(moved), taps, (k)); }
+            FILTER_TAP(1) FILTER_TAP(2) FILTER_TAP(3) FILTER_TAP(4) FILTER_TAP(5) FILTER_TAP(6) FILTER_TAP(7)
+#undef FILTER_TAP
+            const int16x8_t y = vcombine_s16(vshrn_n_s32(vaddq_s32(lo, round), 15), vshrn_n_s32(vaddq_s32(hi, round), 15));
+            vst1q_s16(outp, vrev32q_s16(y));
+            before = now;
+            in1 = in2;
+            in2 += 8;
+            outp += 8;
+        }
+    }
+#else
     for (x = 0; x < count; x += 16) {
         int32_t v[8];
 
@@ -975,6 +1123,7 @@ void alist_filter(
         in2 += 8;
         outp += 8;
     }
+#endif
 
     for (x = 0; x < 8; ++x)
         dram_w16(hle, address + 2 * (x ^ 1), (uint16_t)in2[x - 8]);

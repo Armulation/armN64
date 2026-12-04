@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gfx-host.h"
+
 #define CPU_HZ 93750000
 // About 50 microseconds for the PIF to take or return a 64-byte block.
 #define SI_DMA_CYCLES 4608
@@ -453,29 +455,36 @@ struct N64 {
 	struct RspBlock* rspVariants[1024];
 	// RDP threads (N64_RDP_THREADS), and whether they have commands not yet drawn.
 	int rdpThreads;
-	// N64_RDP_GPU: the RDP's pixels drawn by a GLES 3.1 compute shader (rdp.c), falling back to the
-	// renderer threads where that can't start.
+	// N64_RDP_GPU: a compute shader (rdp.c, shaders/rdp.comp) draws the RDP's pixels on the host's device
+	// (glrHost, GL with compute or Vulkan). If that can't start, the renderer threads draw them.
 	bool rdpGpu;
 	bool rdpPending;
 	// Given each command before the RDP runs it, and a count of 0 after each batch (n64run's
 	// N64RDPDUMP).
 	void (*rdpTap)(struct N64*, const uint64_t* words, int count);
-	// N64_VI_GPU: the VI's filters run by a GLES 3.1 compute shader (n64.c), falling back to the CPU
-	// where that can't start.
+	// N64_VI_GPU: a compute shader (n64.c, shaders/vi.comp) runs the VI's filters on the same device. If
+	// that can't start, the CPU runs them. The CPU also runs them beside the GPU renderer, which has its own
+	// picture.
 	bool viGpu;
 	// The VI's antialiasing, divot and dither filters (N64_VI_FILTERS; off in hle unless asked for).
 	bool viFilters;
-	struct Gles* viGles;
-	// With the GPU RDP, the VI runs in its context on its copy of RDRAM (the program's index + 1, -1
-	// when it doesn't build); where the last GPU picture is.
-	int viSharedProgram;
-	struct Gles* pictureGles;
-	int pictureBinding;
-	// The picture is RGBA bytes for a texture (in the frontend's context), else 0x00RRGGBB.
-	bool pictureRgba;
-	// N64_RDP_GL: the GL renderer draws the RDP's commands (glr.c), with the HLE's corners where it
-	// makes them.
-	bool rdpGl;
+	// The device the GPU RDP and the GPU VI draw on, which the host makes the first time (n64GpuDevice).
+	// Then the VI's program, which reads the GPU RDP's buffers or the rows it uploads, a placeholder buffer
+	// for a binding it doesn't use, and its last picture. The picture is a texture of RGBA bytes, with
+	// pictureWidth by pictureHeight of it used from the top left, plus its readback.
+	GfxDevice* gpuDevice;
+	bool gpuDeviceFailed;
+	GfxProgram* viProgram;
+	GfxBuffer* viNoBuffer;
+	GfxTexture* picture;
+	int pictureWidth, pictureHeight, pictureCapacityWidth, pictureCapacityHeight;
+	GfxReadback* pictureReadback;
+	size_t pictureReadbackSize;
+	// N64_RDP_GL: the GPU renderer (glr.c) draws the RDP's commands, using the HLE's corners where the HLE
+	// makes them. It draws on the device its host gives it, which is the frontend's, set before the
+	// renderer starts (gfx-host.h). With N64_RDP_GL=vk it uses a Vulkan device the host makes itself.
+	bool rdpGl, rdpVulkan;
+	struct GfxHost glrHost;
 	struct Glr* glr;
 	// How many times the RDP's resolution the GL renderer drew the last picture at (N64_GL_SCALE, half
 	// that for a high-resolution image).
@@ -600,10 +609,23 @@ void cheatsApply(struct N64*, const struct Cheats*);
 bool n64PictureStart(struct N64*, int* width, int* height);
 // The last picture's scale: the GPU RDP's high-resolution one (N64_GPU_SCALE), else 1.
 int n64PictureScale(struct N64*);
-// After n64PictureStart, the GL buffer holding the picture in RGBA bytes (with the GPU RDP, in its
-// context); 0 when it is elsewhere.
-unsigned n64PictureBuffer(struct N64*);
-bool n64GlPicture(struct N64*, unsigned* framebuffer, int* x, int* y, int* width, int* height);
+// After n64PictureStart, returns the GPU VI's texture holding the picture (a gfx texture on
+// n64GpuDevice's device, RGBA bytes, row 0 first, at its top left). Returns NULL when the picture is
+// elsewhere.
+struct GfxTexture* n64PictureTexture(struct N64*);
+// After n64PictureStart, reads the picture's pixels back from the GPU (RGBA bytes, width by height).
+// Returns NULL if it can't.
+const uint32_t* n64PictureRead(struct N64*, int width, int height);
+// Returns the device the GPU RDP and the GPU VI draw on, current on the thread. It's a gfx device from
+// glrHost, made the first time it's needed. Returns NULL when there's none.
+GfxDevice* n64GpuDevice(struct N64*);
+// Brings the GPU RDP's and the GPU VI's work back into RDRAM, destroys their objects and gives the
+// device back, for when its context goes away. They're made again on the next device.
+void n64GpuRelease(struct N64*);
+// With the GPU renderer, gets the VI's picture straight from the GPU when the GPU drew it last, with its
+// gamma but no VI filters. Returns the texture holding it (a gfx texture, row 0 first) and where the
+// picture's first pixel is in it.
+bool n64GlPicture(struct N64*, struct GfxTexture** picture, int* x, int* y, int* width, int* height);
 // Frame Skip: whether the VI shows a frame left undrawn (the picture before it stays).
 bool n64PictureSkipped(struct N64*);
 // The GL renderer's Shader Precompile, a few programs a frame (glrPrecompile).
@@ -705,11 +727,24 @@ void jitFree(struct N64*);
 void rdpWait(struct N64*);
 void rdpWaitFor(struct N64*, uint32_t addr, uint32_t len);
 void rdpWaitRead(struct N64*, uint32_t addr, uint32_t len);
-struct Gles* rdpGpuShare(struct N64*, uint32_t addr, uint32_t len);
+// The GPU RDP's device and buffers, for VI work that runs after its drawing. They are RDRAM followed by
+// its hidden bits, and the high-resolution images (NULL if there are none).
+struct RdpGpuShared {
+	GfxDevice* device;
+	GfxBuffer* rdram;
+	size_t rdramSize;
+	GfxBuffer* hi;
+	size_t hiSize;
+};
+bool rdpGpuShare(struct N64*, uint32_t addr, uint32_t len, struct RdpGpuShared* shared);
+void rdpGpuRelease(struct N64*);
 int rdpGpuScale(struct N64*);
-int* rdpGpuViProgram(struct N64*);
 bool rdpGpuHires(struct N64*, uint32_t origin, int stride, bool wide, int rows, int* base, int* x, int* y);
 void rdpWaitDrawn(struct N64*, uint32_t addr, uint32_t len);
+// Creates the GPU RDP or GPU renderer now, if wanted, instead of at the first commands, so their programs
+// and pipelines start compiling while the game boots (in the background where the driver can). Call it
+// with the renderer's host's context current.
+void rdpStartRenderers(struct N64*);
 bool frameSkipped(struct N64*, uint32_t origin);
 // A color image at addr: whether a skipped frame is drawn into it.
 bool frameSkipImage(struct N64*, uint32_t addr);

@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // High-level graphics (N64_ACCURACY=hle): a graphics task's display list run here instead of by its
 // microcode, for the Fast3D family (Fast3D, F3DEX, F3DEX2), with the triangles and other commands
@@ -637,6 +640,18 @@ static void cbfdLight(struct Hle* h, struct Vertex* v, const float* e, float dir
 	v->r *= rgb[0] > 1 ? 1 : rgb[0], v->g *= rgb[1] > 1 ? 1 : rgb[1], v->b *= rgb[2] > 1 ? 1 : rgb[2];
 }
 
+// c / 255.0f for each byte c, worked out by the compiler so each is the correctly rounded quotient of a
+// real division, without dividing for every vertex's colour.
+#define UNIT255_1(c) (float) (c) / 255.0f
+#define UNIT255_4(c) UNIT255_1(c), UNIT255_1((c) + 1), UNIT255_1((c) + 2), UNIT255_1((c) + 3)
+#define UNIT255_16(c) UNIT255_4(c), UNIT255_4((c) + 4), UNIT255_4((c) + 8), UNIT255_4((c) + 12)
+#define UNIT255_64(c) UNIT255_16(c), UNIT255_16((c) + 16), UNIT255_16((c) + 32), UNIT255_16((c) + 48)
+static const float unit255[256] = { UNIT255_64(0), UNIT255_64(64), UNIT255_64(128), UNIT255_64(192) };
+#undef UNIT255_64
+#undef UNIT255_16
+#undef UNIT255_4
+#undef UNIT255_1
+
 static void loadVertices(struct N64* n, struct Hle* h, uint32_t a, int first, int count) {
 	charge(n, h, COST_VERTEX, count);
 	a = address(h, a);
@@ -659,24 +674,45 @@ static void loadVertices(struct N64* n, struct Hle* h, uint32_t a, int first, in
 		}
 	}
 	bool const pd = h->family == FAMILY_F3DPD;
+#if defined(__ARM_NEON)
+	// Transform the position by all of the combined matrix's columns at once, computing
+	// ((x * m[0] + y * m[4]) + z * m[8]) + m[12] in each lane. Each step rounds the way the scalar sum does,
+	// with no fused multiply-adds (-ffp-contract=off).
+	const float32x4_t m0 = vld1q_f32(h->mvp), m4 = vld1q_f32(h->mvp + 4), m8 = vld1q_f32(h->mvp + 8), m12 = vld1q_f32(h->mvp + 12);
+#endif
 	for (int i = 0; i < count && first + i < VERTICES; ++i, a += pd ? 12 : 16) {
 		struct Vertex* v = &h->v[first + i];
 		// The colour (or normal): in the vertex, or for F3DPD in the table at its index.
 		uint32_t const ca = pd ? h->colorBase + (rd16(n, a + 6) & 0xFF) : a + 12;
+#if defined(__ARM_NEON)
+		float32x4_t xyz;
+		if (!(a & 1) && a <= RDRAM_SIZE - 8) {
+			// x, y and z are big-endian in the vertex's first eight bytes, read the way rd16 reads them.
+			xyz = vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_u8(vrev16_u8(vld1_u8(&n->rdram[a])))));
+		} else {
+			const float w3[4] = { rd16(n, a), rd16(n, a + 2), rd16(n, a + 4), 0 };
+			xyz = vld1q_f32(w3);
+		}
+		float32x4_t p = vmulq_laneq_f32(m0, xyz, 0);
+		p = vaddq_f32(p, vmulq_laneq_f32(m4, xyz, 1));
+		p = vaddq_f32(p, vmulq_laneq_f32(m8, xyz, 2));
+		vst1q_f32(&v->x, vaddq_f32(p, m12));
+#else
 		float x = rd16(n, a), y = rd16(n, a + 2), z = rd16(n, a + 4);
 		const float* m = h->mvp;
 		v->x = x * m[0] + y * m[4] + z * m[8] + m[12];
 		v->y = x * m[1] + y * m[5] + z * m[9] + m[13];
 		v->z = x * m[2] + y * m[6] + z * m[10] + m[14];
 		v->w = x * m[3] + y * m[7] + z * m[11] + m[15];
+#endif
 		float s = rd16(n, a + 8), t = rd16(n, a + 10);
 		uint8_t c[4] = { n->rdram[ca & (RDRAM_SIZE - 1)], n->rdram[(ca + 1) & (RDRAM_SIZE - 1)], n->rdram[(ca + 2) & (RDRAM_SIZE - 1)], n->rdram[(ca + 3) & (RDRAM_SIZE - 1)] };
-		v->a = c[3] / 255.0f;
+		v->a = unit255[c[3]];
 		if (h->cbfd && (h->geometry & (GEOM_LIGHTING | GEOM_TEXTURE_GEN))) {
 			uint32_t const na = h->cbfdNormals + (uint32_t) (first + i) * 2;
 			float e[3] = { rd8(n, na), rd8(n, na + 1), rd8(n, a + 7) };
 			normalize(e);
-			v->r = c[0] / 255.0f, v->g = c[1] / 255.0f, v->b = c[2] / 255.0f;
+			v->r = unit255[c[0]], v->g = unit255[c[1]], v->b = unit255[c[2]];
 			if ((h->geometry & GEOM_LIGHTING) && rd16(n, a + 6) >= 0) {
 				cbfdLight(h, v, e, dirs);
 			}
@@ -700,7 +736,7 @@ static void loadVertices(struct N64* n, struct Hle* h, uint32_t a, int first, in
 				v->g = rgb[1] > 1 ? 1 : rgb[1];
 				v->b = rgb[2] > 1 ? 1 : rgb[2];
 			} else {
-				v->r = c[0] / 255.0f, v->g = c[1] / 255.0f, v->b = c[2] / 255.0f;
+				v->r = unit255[c[0]], v->g = unit255[c[1]], v->b = unit255[c[2]];
 			}
 			if ((h->geometry & GEOM_TEXTURE_GEN) && h->flx) {
 				float d[3];
@@ -722,7 +758,7 @@ static void loadVertices(struct N64* n, struct Hle* h, uint32_t a, int first, in
 				}
 			}
 		} else {
-			v->r = c[0] / 255.0f, v->g = c[1] / 255.0f, v->b = c[2] / 255.0f;
+			v->r = unit255[c[0]], v->g = unit255[c[1]], v->b = unit255[c[2]];
 		}
 		// Texture coordinates are s10.5 (generated ones texels), scaled by G_TEXTURE.
 		if (h->am && !(h->geometry & GEOM_TEXTURE_GEN)) {
