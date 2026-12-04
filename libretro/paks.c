@@ -36,7 +36,7 @@ static int plugged[4];
 static char cardDir[4096];
 
 void paksInit(const char* dir) {
-	snprintf(cardDir, sizeof(cardDir), "%s/armN64/ControllerPak", dir ? dir : ".");
+	snprintf(cardDir, sizeof(cardDir), "%s/arqN64/ControllerPak", dir ? dir : ".");
 	memset(cardLoaded, 0, sizeof(cardLoaded));
 	memset(plugged, 0, sizeof(plugged));
 }
@@ -556,7 +556,7 @@ static void act(struct N64* n, uint32_t pressed) {
 		if (m.fileCount) {
 			m.mode = MODE_IMPORT;
 		} else {
-			say("No .note files in saves/armN64/ControllerPak/notes");
+			say("No .note files in saves/arqN64/ControllerPak/notes");
 		}
 	} else if (pressed & START) {
 		m.mode = MODE_FORMAT;

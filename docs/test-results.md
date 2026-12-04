@@ -60,7 +60,7 @@ antialiased triangle's pixels are taken by their first sample.
 
 The ROM counts loop iterations between two scanlines (a loop of four 1-cycle instructions and one VI register read). Hardware counts are in the ROM.
 
-| Instruction | Hardware | armN64 |
+| Instruction | Hardware | arqN64 |
 |---|---|---|
 | ADD (and other 1-cycle ops) | 0xDB1C | 0xDB2C |
 | DIV / DIVU | 0x5E71 | 0x5E4B |

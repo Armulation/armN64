@@ -2837,11 +2837,11 @@ static struct Gpu* gpuCreate(struct N64* n) {
 	g->small = gfxCaps(d)->smallStorage && !(small && !strcmp(small, "0"));
 	struct GfxCode const code = g->small ? (struct GfxCode) GFX_CODE(small_rdp_comp) : (struct GfxCode) GFX_CODE(rdp_comp);
 	g->drawProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = code, .bindings = { s, s, s, s, [6] = s },
-	                                                                .constantBytes = 64, .specs = 3, .name = "armN64's GPU RDP" });
+	                                                                .constantBytes = 64, .specs = 3, .name = "arqN64's GPU RDP" });
 	g->gatherProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(gather_comp), .bindings = { s, [5] = s },
-	                                                                  .constantBytes = 16, .name = "armN64's GPU RDP gather" });
+	                                                                  .constantBytes = 16, .name = "arqN64's GPU RDP gather" });
 	g->applyProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(apply_comp), .bindings = { [1] = s, s, [5] = s },
-	                                                                 .constantBytes = 16, .name = "armN64's GPU RDP apply" });
+	                                                                 .constantBytes = 16, .name = "arqN64's GPU RDP apply" });
 	g->rdramBuffer = storage(d, RDRAM_SIZE + RDRAM_SIZE / 2);
 	g->lastBuffer = storage(d, GPU_LAST_SIZE * 4);
 	g->patchBuffer = storage(d, GPU_PATCHES_MAX * 4);
@@ -2927,7 +2927,7 @@ static void hiStart(struct Gpu* g, int scale) {
 	}
 	g->hiFillProgram = gfxCreateProgram(g->d, &(struct GfxProgramInfo) { .compute = GFX_CODE(hifill_comp),
 	                                                                      .bindings = { GFX_BIND_STORAGE, [6] = GFX_BIND_STORAGE },
-	                                                                      .constantBytes = 32, .name = "armN64's GPU RDP high resolution" });
+	                                                                      .constantBytes = 32, .name = "arqN64's GPU RDP high resolution" });
 	g->hiScale = scale;
 	g->hiBufferSize = hiSlot(g) * GPU_HI_IMAGES * 4;
 	g->hiBuffer = g->hiFillProgram ? storage(g->d, g->hiBufferSize) : NULL;

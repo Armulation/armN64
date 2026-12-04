@@ -72,7 +72,7 @@ static void sample_mix(int16_t* dst, int16_t src, int16_t gain)
     *dst = clamp_s16(*dst + ((src * gain) >> 15));
 }
 
-/* armN64: eight samples mixed as sample_mix mixes them, in DMEM order (the compiler's vectors) */
+/* arqN64: eight samples mixed as sample_mix mixes them, in DMEM order (the compiler's vectors) */
 typedef int32_t v4si __attribute__((vector_size(16)));
 
 static void sample_mix8(int16_t* dst, const int16_t* src, const int16_t* gains)
@@ -96,7 +96,7 @@ static void sample_mix8(int16_t* dst, const int16_t* src, const int16_t* gains)
 }
 
 #if !defined(__ARM_NEON)
-/* armN64: eight samples added with saturation */
+/* arqN64: eight samples added with saturation */
 static void sample_add8(int16_t* dst, const int16_t* src)
 {
     int16_t out[8];
@@ -214,7 +214,7 @@ void alist_save(struct hle_t* hle, uint16_t dmem, uint32_t address, uint16_t cou
 
 void alist_move(struct hle_t* hle, uint16_t dmemo, uint16_t dmemi, uint16_t count)
 {
-    /* armN64: when both addresses sit at the same place in their words, move the bytes between the first
+    /* arqN64: when both addresses sit at the same place in their words, move the bytes between the first
      * and last whole words in one go. A word's bytes are reversed in alist_buffer, but whole words keep
      * their places, so this gives the same result as the byte-by-byte copy. That holds unless the copy
      * runs into what it already wrote (the destination starts after the source, inside it) or DMEM's end
@@ -380,7 +380,7 @@ void alist_envmix_exp(
             ramps[1].step = (exp_seq[1] - ramps[1].value) >> 3;
         }
 
-        /* armN64: the block's gains in turn, then its mixes, each in DMEM order (S only swaps samples
+        /* arqN64: the block's gains in turn, then its mixes, each in DMEM order (S only swaps samples
          * within it), the wet ones with aux only */
         int16_t samples[8], gains[4][8];
         for (x = 0; x < 8; ++x) {
@@ -537,7 +537,7 @@ void alist_envmix_lin(
     }
 
     count >>= 1;
-    /* armN64: eight samples at a time, as alist_envmix_exp does them */
+    /* arqN64: eight samples at a time, as alist_envmix_exp does them */
     for (k = 0; k + 8 <= count; k += 8) {
         int16_t samples[8], gains8[4][8];
         size_t x;
@@ -616,7 +616,7 @@ void alist_envmix_nead(
     const uint32_t x2 = (uint32_t)(int32_t)xors[2], x3 = (uint32_t)(int32_t)xors[3];
 
 #if defined(__ARM_NEON)
-    /* armN64: the same eight samples at once. (s * e) >> 16 truncated to 16 bits is bits 16-31 of the
+    /* arqN64: the same eight samples at once. (s * e) >> 16 truncated to 16 bits is bits 16-31 of the
      * product, which fits in a signed 32-bit value (|s| <= 32768, e <= 65535). The xors use only their low
      * halves. The four mixes happen in the same order and saturate the same way. */
     while (count != 0) {
@@ -648,7 +648,7 @@ void alist_envmix_nead(
     while (count != 0) {
         size_t i;
         int16_t s[8], l[8], r[8], l2[8], r2[8];
-        /* armN64: in DMEM order (S only swaps samples within the eight), the samples taken first
+        /* arqN64: in DMEM order (S only swaps samples within the eight), the samples taken first
          * and each mix in turn */
         memcpy(s, in, sizeof(s));
         for(i = 0; i < 8; ++i) {
@@ -783,7 +783,7 @@ void alist_resample(
         alist_resample_load(hle, address, ipos, &pitch_accu);
 
 #if defined(__ARM_NEON)
-    /* armN64: four outputs at a time, when every sample read and written is inside alist_buffer (its
+    /* arqN64: four outputs at a time, when every sample read and written is inside alist_buffer (its
      * 2048 halfwords, below sample()'s 0xfff wrap) and no output lands on an input. For each output, load
      * the eight halfwords at its even position and pick its four samples in order. The pick depends on
      * whether the position is odd or even, and swaps the halves of each word. Multiply them by the
@@ -876,7 +876,7 @@ static unsigned int adpcm_predict_frame_4bits(struct hle_t* hle,
     unsigned int rshift = (scale < 12) ? 12 - scale : 0;
 
 #if defined(__ARM_NEON)
-    /* armN64: all 16 nibbles at once. Each one moves to the top of a halfword and is shifted down
+    /* arqN64: all 16 nibbles at once. Each one moves to the top of a halfword and is shifted down
      * arithmetically, high nibble first. */
     uint8_t bytes[8];
     for(i = 0; i < 8; ++i)
@@ -959,7 +959,7 @@ void alist_adpcm(
         adpcm_compute_residuals(last_frame + 8, frame + 8, cb_entry, last_frame + 6 , 8);
 
 #if defined(__ARM_NEON)
-        /* armN64: store a word-aligned frame that doesn't wrap at DMEM's end in one go, swapping each
+        /* arqN64: store a word-aligned frame that doesn't wrap at DMEM's end in one go, swapping each
          * word's halves. */
         if (!(dmemo & 3) && dmemo <= 0x1000 - 32) {
             vst1q_s16((int16_t*)(hle->alist_buffer + dmemo), vrev32q_s16(vld1q_s16(last_frame)));
@@ -988,7 +988,7 @@ void alist_filter(
     int16_t outbuff[0x3c0];
     int16_t *outp = outbuff;
 
-    /* armN64: the tables and the last input as mupen64plus's word-swapped DRAM has them, halfword k
+    /* arqN64: the tables and the last input as mupen64plus's word-swapped DRAM has them, halfword k
      * being k ^ 1. */
     int16_t lutt6[8], lutt5[8], last[8];
     for (x = 0; x < 8; ++x) {
@@ -1009,7 +1009,7 @@ void alist_filter(
     }
 
 #if defined(__ARM_NEON)
-    /* armN64: put the halfwords of each word in order, with X the eight samples before followed by the
+    /* arqN64: put the halfwords of each word in order, with X the eight samples before followed by the
      * eight now, and T[k] = lutt6[k ^ 1]. Then output n is the sum of T[k] * X[n - k] for k from 0 to 7,
      * and all eight outputs come at once from X shifted k lanes along. Their 32-bit sums wrap like the
      * scalar ones, (v + 0x4000) >> 15 is truncated to 16 bits as it's stored, and the halves are swapped

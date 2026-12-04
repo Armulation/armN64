@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.13)
-project(armN64 C)
+project(arqN64 C)
 
 set(CMAKE_C_STANDARD 11)
 # The libretro core is a shared library built from the same emulator.
@@ -16,15 +16,15 @@ endif()
 # Turn this off when the toolchain picks the CPU (a distribution's package for each device). ARM builds
 # target ARMv8.0 because many handheld CPUs lack the ARMv8.1 atomics; GCC's outline atomics still use
 # them on CPUs that have them.
-option(ARMN64_TUNE "Build for x86-64-v2, or ARMv8.0 tuned for the Cortex-A55" ON)
+option(ARQ_N64_TUNE "Build for x86-64-v2, or ARMv8.0 tuned for the Cortex-A55" ON)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-	if(ARMN64_TUNE)
+	if(ARQ_N64_TUNE)
 		add_compile_options(-march=x86-64-v2)
 	endif()
 	set(JIT_SOURCES src/jit_x64.c src/rsp_jit.c src/rsp_jit_x64.c)
 	add_compile_definitions(N64_HAS_JIT)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64" AND EXISTS ${CMAKE_SOURCE_DIR}/src/jit_a64.c)
-	if(ARMN64_TUNE)
+	if(ARQ_N64_TUNE)
 		add_compile_options(-march=armv8-a -mtune=cortex-a55)
 	endif()
 	set(JIT_SOURCES src/jit_a64.c src/rsp_jit.c src/rsp_jit_a64.c)
@@ -42,38 +42,38 @@ set_source_files_properties(src/audio_hle/alist.c src/audio_hle/alist_audio.c sr
 	PROPERTIES COMPILE_OPTIONS -fno-strict-aliasing)
 target_include_directories(n64 PUBLIC src)
 find_package(Threads REQUIRED)
-# What the core shares with Armulators, copied into shared/ (tools/check-shared.sh compares): the
+# What the core shares with Arqulators, copied into shared/ (tools/check-shared.sh compares): the
 # code generators, the libretro core's helpers and the Pak manager's font.
 target_include_directories(n64 PRIVATE shared/emit)
 target_link_libraries(n64 m Threads::Threads ${CMAKE_DL_LIBS})
-# The GPU renderer (src/glr.c) draws through Armulators' gfx, on Vulkan or GL. gfx comes from the
-# armulators submodule (armulators/cmake/gfx.cmake; run git submodule update --init). The renderer's
+# The GPU renderer (src/glr.c) draws through Arqulators' gfx, on Vulkan or GL. gfx comes from the
+# arqulators submodule (arqulators/cmake/gfx.cmake; run git submodule update --init). The renderer's
 # shaders are compiled to SPIR-V during the build, and to GLSL for GL. gfx needs C++ for AMD's Vulkan
 # Memory Allocator.
-if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/armulators/cmake/gfx.cmake)
-	message(FATAL_ERROR "The GPU renderer takes gfx from the armulators submodule: git submodule update --init")
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/cmake/gfx.cmake)
+	message(FATAL_ERROR "The GPU renderer takes gfx from the arqulators submodule: git submodule update --init")
 endif()
 enable_language(CXX)
-include(armulators/cmake/gfx.cmake)
-armulators_gfx()
-armulators_spirv(n64 src/shaders/draw.vert src/shaders/draw.frag src/shaders/blit.vert src/shaders/blit.frag src/shaders/depth.frag)
+include(arqulators/cmake/gfx.cmake)
+arqulators_gfx()
+arqulators_spirv(n64 src/shaders/draw.vert src/shaders/draw.frag src/shaders/blit.vert src/shaders/blit.frag src/shaders/depth.frag)
 # Compute shaders for the GPU RDP (rdp.c) and the GPU VI (n64.c).
-armulators_spirv(n64 src/shaders/rdp.comp src/shaders/vi.comp src/shaders/gather.comp src/shaders/apply.comp src/shaders/hifill.comp)
+arqulators_spirv(n64 src/shaders/rdp.comp src/shaders/vi.comp src/shaders/gather.comp src/shaders/apply.comp src/shaders/hifill.comp)
 # More draw.frag variants: one that writes the primitive's depth (DEPTH), one that reads the image where
 # it draws (FETCH), and one that does both.
-armulators_spirv(n64 src/shaders/draw.frag DEFINES DEPTH PREFIX depth_)
-armulators_spirv(n64 src/shaders/draw.vert DEFINES MARK PREFIX mark_)
-armulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH PREFIX fetch_)
-armulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH DEPTH PREFIX fetch_depth_)
+arqulators_spirv(n64 src/shaders/draw.frag DEFINES DEPTH PREFIX depth_)
+arqulators_spirv(n64 src/shaders/draw.vert DEFINES MARK PREFIX mark_)
+arqulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH PREFIX fetch_)
+arqulators_spirv(n64 src/shaders/draw.frag DEFINES FETCH DEPTH PREFIX fetch_depth_)
 # A GPU RDP variant that reads and writes RDRAM and TMEM a byte or halfword at a time (8- and 16-bit
 # storage). Vulkan only.
-armulators_spirv(n64 src/shaders/rdp.comp DEFINES SMALL_STORAGE PREFIX small_ VULKAN 1.1)
-target_link_libraries(n64 armulators-gfx)
-set(ARMN64_LINKER_LANGUAGE CXX)
+arqulators_spirv(n64 src/shaders/rdp.comp DEFINES SMALL_STORAGE PREFIX small_ VULKAN 1.1)
+target_link_libraries(n64 arqulators-gfx)
+set(ARQ_N64_LINKER_LANGUAGE CXX)
 
 add_executable(n64run tools/n64run.c)
 target_link_libraries(n64run n64)
-set_target_properties(n64run PROPERTIES LINKER_LANGUAGE ${ARMN64_LINKER_LANGUAGE})
+set_target_properties(n64run PROPERTIES LINKER_LANGUAGE ${ARQ_N64_LINKER_LANGUAGE})
 
 # The libretro core.
 # The Controller Pak manager's font (Inter, OFL) as a C array. The core and the app both compile
@@ -83,34 +83,34 @@ set(PAKS_FONT ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/Inter-Medium.otf)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc
 	COMMAND ${CMAKE_COMMAND} -DFONTS=${PAKS_FONT} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc -P ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/embed.cmake
 	DEPENDS ${PAKS_FONT} ${CMAKE_CURRENT_SOURCE_DIR}/shared/fonts/embed.cmake VERBATIM)
-add_custom_target(armn64-paks-font DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc)
+add_custom_target(arq_n64-paks-font DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/paks_font.inc)
 set(PAKS_SOURCES libretro/paks.c)
 set(PAKS_INCLUDES ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shared)
 
 # Games on top of a cheat cartridge read out of a .zip too, where zlib is there.
 find_package(ZLIB QUIET)
-add_library(armn64_libretro SHARED libretro/libretro.c libretro/games.c shared/libretro/options.c shared/libretro/stick.c ${PAKS_SOURCES})
-target_include_directories(armn64_libretro PRIVATE ${PAKS_INCLUDES} shared/libretro)
-target_link_libraries(armn64_libretro n64)
-add_dependencies(armn64_libretro armn64-paks-font)
+add_library(arq_n64_libretro SHARED libretro/libretro.c libretro/games.c shared/libretro/options.c shared/libretro/stick.c ${PAKS_SOURCES})
+target_include_directories(arq_n64_libretro PRIVATE ${PAKS_INCLUDES} shared/libretro)
+target_link_libraries(arq_n64_libretro n64)
+add_dependencies(arq_n64_libretro arq_n64-paks-font)
 if(ZLIB_FOUND)
-	set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS ARMN64_ZIP)
-	target_link_libraries(armn64_libretro ZLIB::ZLIB)
+	set_source_files_properties(libretro/games.c PROPERTIES COMPILE_DEFINITIONS ARQ_N64_ZIP)
+	target_link_libraries(arq_n64_libretro ZLIB::ZLIB)
 	set(GAMES_ZLIB ZLIB::ZLIB)
 endif()
-set_target_properties(armn64_libretro PROPERTIES PREFIX "" LINKER_LANGUAGE ${ARMN64_LINKER_LANGUAGE})
-target_link_options(armn64_libretro PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/shared/libretro/link.T -Wl,--no-undefined)
+set_target_properties(arq_n64_libretro PROPERTIES PREFIX "" LINKER_LANGUAGE ${ARQ_N64_LINKER_LANGUAGE})
+target_link_options(arq_n64_libretro PRIVATE -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/shared/libretro/link.T -Wl,--no-undefined)
 
-# armn64, the standalone app: Armulators' (armulators/app, the only part that needs the submodule)
+# arq_n64, the standalone app: Arqulators' (arqulators/app, the only part that needs the submodule)
 # with the core linked in, named by app.cmake, with its own rules from app/.
-option(ARMN64_APP "Build armn64, the standalone SDL2 app" OFF)
-if(ARMN64_APP)
-	add_subdirectory(armulators)
+option(ARQ_N64_APP "Build arq_n64, the standalone SDL2 app" OFF)
+if(ARQ_N64_APP)
+	add_subdirectory(arqulators)
 	set(APP_VULKAN_ARGS)
-	if(ARMN64_LINKER_LANGUAGE STREQUAL "CXX")
-		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/armulators/deps/vulkan/include)
+	if(ARQ_N64_LINKER_LANGUAGE STREQUAL "CXX")
+		set(APP_VULKAN_ARGS VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
 	endif()
-	armulators_app(armn64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
+	arqulators_app(arq_n64-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
 		SOURCES libretro/libretro.c libretro/games.c ${PAKS_SOURCES} app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${PAKS_INCLUDES} LIBS n64 ${GAMES_ZLIB} ${APP_VULKAN_ARGS})
-	add_dependencies(armn64-app armn64-paks-font)
+	add_dependencies(arq_n64-app arq_n64-paks-font)
 endif()

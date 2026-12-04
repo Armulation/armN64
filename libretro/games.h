@@ -2,8 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
-#ifndef ARMN64_LIBRETRO_GAMES_H
-#define ARMN64_LIBRETRO_GAMES_H
+#ifndef ARQ_N64_LIBRETRO_GAMES_H
+#define ARQ_N64_LIBRETRO_GAMES_H
 
 #include <stdbool.h>
 #include <stddef.h>

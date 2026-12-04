@@ -1,18 +1,18 @@
-# What the standalone app (Armulators' app/) is for this core: its names, Android package, look and the
+# What the standalone app (Arqulators' app/) is for this core: its names, Android package, look and the
 # games it opens. CMake writes them into app-info.h for the C code.
-set(APP_ID armn64)
-set(APP_NAME armN64)
-set(APP_WORDMARK ARMN64)
+set(APP_ID arq_n64)
+set(APP_NAME arqN64)
+set(APP_WORDMARK ARQN64)
 set(APP_ACCENT Green)
-set(APP_JAVA_PACKAGE org.armn64.app)
-set(APP_JAVA_CLASS Armn64)
+set(APP_JAVA_PACKAGE org.arq_n64.app)
+set(APP_JAVA_CLASS Arq_n64)
 # Its version, and how it's built: the CMake option that turns it on, its target, and the packages'
 # other CMake arguments.
 set(APP_VERSION 1.5)
-set(APP_BUILD_OPTION ARMN64_APP)
-set(APP_BUILD_TARGET armn64-app)
+set(APP_BUILD_OPTION ARQ_N64_APP)
+set(APP_BUILD_TARGET arq_n64-app)
 # The packages run on any 64-bit ARM or x86-64 machine, not only the Cortex-A55's kind.
-set(APP_BUILD_ARGS -DARMN64_TUNE=OFF)
+set(APP_BUILD_ARGS -DARQ_N64_TUNE=OFF)
 # For the desktop: what it is, and the files it opens.
 set(APP_COMMENT "Nintendo 64 emulator")
 set(APP_MIME application/x-n64-rom application/zip)
@@ -34,7 +34,7 @@ set(APP_SYSTEM_n64 "Nintendo 64" nintendo64 "nintendo 64" 64dd)
 set(APP_KEYS LSHIFT LCTRL NONE RETURN W S A D NONE NONE X C Z NONE NONE NONE UP DOWN LEFT RIGHT I K J L)
 set(APP_BUTTON_NAMES A B - Start "D-Pad Up" "D-Pad Down" "D-Pad Left" "D-Pad Right" - - L R Z - - -
 	"Stick Up" "Stick Down" "Stick Left" "Stick Right" "C Up" "C Down" "C Left" "C Right")
-# A controller's defaults, in the same order (Armulators' PADB_ names): the C buttons are the right
+# A controller's defaults, in the same order (Arqulators' PADB_ names): the C buttons are the right
 # stick's directions, C Down and C Left also on the east and north buttons (their alternates), and
 # libretro's A and X, which the core reads as C Down and C Left too, on nothing.
 set(APP_PAD SOUTH WEST SELECT START UP DOWN LEFT RIGHT NONE NONE L1 R1 L2 R2 L3 R3

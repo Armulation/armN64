@@ -13,7 +13,7 @@ and checks every bit of the picture's colour and coverage against one taken on a
   tools/snapper64.py --list                        lists the configurations
 
 The ROM isn't in the repository. Give it with --rom or $SNAPPER64_ROM, or use the cache ($XDG_CACHE_HOME
-or ~/.cache, then armN64/snapper64-<version>.z64), which --fetch fills. n64run presses A in the menu (Run
+or ~/.cache, then arqN64/snapper64-<version>.z64), which --fetch fills. n64run presses A in the menu (Run
 All) and runs the fields. Then this script reads the results from its RDRAM dump (the ROM's own counters,
 the same numbers its menu shows) and the names of the failing pictures from its IS-Viewer log.
 
@@ -72,7 +72,7 @@ FIELDS = 14000  # enough for the CPU renderer to finish, with room to spare
 
 def cachedRom():
 	base = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
-	return os.path.join(base, 'armN64', 'snapper64-%s.z64' % VERSION)
+	return os.path.join(base, 'arqN64', 'snapper64-%s.z64' % VERSION)
 
 
 def sha256(path):

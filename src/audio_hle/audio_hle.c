@@ -1,5 +1,5 @@
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
- *   Mupen64plus-rsp-hle - hle.c (audio task detection), armN64 glue      *
+ *   Mupen64plus-rsp-hle - hle.c (audio task detection), arqN64 glue      *
  *   Mupen64Plus homepage: https://mupen64plus.org/                        *
  *   Copyright (C) 2012 Bobby Smiles                                       *
  *   Copyright (C) 2009 Richard Goedeken                                   *
@@ -21,7 +21,7 @@
  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
-/* armN64: the audio tasks of mupen64plus-rsp-hle for HLE accuracy, which puts speed first. A task
+/* arqN64: the audio tasks of mupen64plus-rsp-hle for HLE accuracy, which puts speed first. A task
  * whose microcode isn't one of these is left to the RSP. */
 
 #include <stdarg.h>
@@ -85,7 +85,7 @@ static ucode_func_t try_audio_task_detection(struct hle_t* hle)
                 return &alist_process_nead_ac;
             case 0x00010010: /* MusyX v2 (IndianaJones, BattleForNaboo) */
                 return &musyx_v2_task;
-            /* armN64: Mario Artist Talent Studio and FZeroX Expansion run on the RSP. */
+            /* arqN64: Mario Artist Talent Studio and FZeroX Expansion run on the RSP. */
             }
         }
     } else {
@@ -113,7 +113,7 @@ static ucode_func_t try_audio_task_detection(struct hle_t* hle)
     return NULL;
 }
 
-/* armN64: the video microcodes of re2.c and hvqm.c (graphics tasks), from hle.c's
+/* arqN64: the video microcodes of re2.c and hvqm.c (graphics tasks), from hle.c's
  * try_normal_task_detection. */
 static ucode_func_t try_video_task_detection(struct hle_t* hle)
 {
@@ -182,7 +182,7 @@ static uint64_t audioHleRun(struct N64* n, uint8_t* dram)
     return run == &decode_video_frame_task ? 407600 : run == &fill_video_double_buffer_task ? 422900 : 4096;
 }
 
-/* armN64: the bytes of DRAM the task wrote last, for the machine (the RDP's pages, compiled code);
+/* arqN64: the bytes of DRAM the task wrote last, for the machine (the RDP's pages, compiled code);
  * not for the copy N64AUDIOCHECK runs on. */
 void hle_written(struct hle_t* hle)
 {

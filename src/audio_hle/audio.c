@@ -123,7 +123,7 @@ void adpcm_compute_residuals(int16_t* dst, const int16_t* src,
     assert(count <= 8);
 
 #if defined(__ARM_NEON)
-    /* armN64: all eight at once. Each output depends only on the inputs, not on earlier outputs. rdot's
+    /* arqN64: all eight at once. Each output depends only on the inputs, not on earlier outputs. rdot's
      * sum over the inputs before it through book2 is the inputs shifted along m lanes times book2[m - 1],
      * so all eight can be computed together. The 32-bit sums wrap the same way the scalar ones do, and
      * the saturating narrow matches clamp_s16(accu >> 11). */

@@ -729,7 +729,7 @@ static bool viGpuReady(struct N64* n, GfxDevice* d, int width, int height) {
 		enum GfxBindingType const s = GFX_BIND_STORAGE;
 		n->viProgram = gfxCreateProgram(d, &(struct GfxProgramInfo) { .compute = GFX_CODE(vi_comp),
 		                                                              .bindings = { s, s, GFX_BIND_STORAGE_TEXTURE, [6] = s },
-		                                                              .constantBytes = 32, .specs = 2, .name = "armN64's GPU VI" });
+		                                                              .constantBytes = 32, .specs = 2, .name = "arqN64's GPU VI" });
 		n->viNoBuffer = n->viProgram ? gfxCreateBuffer(d, &(struct GfxBufferInfo) { 16, GFX_BUFFER_STORAGE, GFX_MEMORY_GPU }) : NULL;
 		if (!n->viNoBuffer) {
 			fprintf(stderr, "GPU VI unavailable (%s), using the CPU\n", gfxError(d));

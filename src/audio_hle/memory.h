@@ -137,7 +137,7 @@ static inline void dmem_store_u32(struct hle_t* hle, const uint32_t* src, uint16
 }
 
 /* convenient functions DRAM access
- * armN64: RDRAM is big-endian bytes (not host-order words), so DRAM goes through accessors. */
+ * arqN64: RDRAM is big-endian bytes (not host-order words), so DRAM goes through accessors. */
 static inline uint8_t dram_r8(struct hle_t* hle, uint32_t address)
 {
     return hle->dram[address & hle->dram_mask];
@@ -177,7 +177,7 @@ static inline void dram_w32(struct hle_t* hle, uint32_t address, uint32_t value)
     dram_w16(hle, address + 2, (uint16_t)value);
 }
 
-/* armN64: whether a DMA of count bytes moves whole words: both ends aligned, DRAM not wrapping. */
+/* arqN64: whether a DMA of count bytes moves whole words: both ends aligned, DRAM not wrapping. */
 static inline int dma_words(const struct hle_t* hle, unsigned offset, uint32_t address, size_t count)
 {
     uint32_t a = address & hle->dram_mask;
@@ -189,7 +189,7 @@ static inline uint32_t dma_word(uint32_t v)
     return S8 ? __builtin_bswap32(v) : v;
 }
 
-/* armN64: DMA between DRAM and a buffer laid out as DMEM (host-order words), byte for byte. */
+/* arqN64: DMA between DRAM and a buffer laid out as DMEM (host-order words), byte for byte. */
 static inline void dram_to_buffer(struct hle_t* hle, unsigned char* buffer, unsigned offset, uint32_t address, size_t count)
 {
     if (dma_words(hle, offset, address, count)) {
@@ -229,7 +229,7 @@ static inline void buffer_to_dram(struct hle_t* hle, uint32_t address, const uns
         dram_w8(hle, address + (uint32_t)i, buffer[(offset + i) ^ S8]);
 }
 
-/* armN64: halfwords as mupen64plus's word-swapped DRAM lays them out, element i being halfword i ^ 1:
+/* arqN64: halfwords as mupen64plus's word-swapped DRAM lays them out, element i being halfword i ^ 1:
  * what memcpy between DRAM and a local array gives there. */
 static inline void dram_load_swapped16(struct hle_t* hle, int16_t* dst, uint32_t address, size_t count)
 {
