@@ -69,7 +69,7 @@ static void sample_mix(int16_t* dst, int16_t src, int16_t gain)
     *dst = clamp_s16(*dst + ((src * gain) >> 15));
 }
 
-/* armN64: eight samples mixed as sample_mix mixes them, in DMEM order (the compiler's vectors) */
+/* arqN64: eight samples mixed as sample_mix mixes them, in DMEM order (the compiler's vectors) */
 typedef int32_t v4si __attribute__((vector_size(16)));
 
 static void sample_mix8(int16_t* dst, const int16_t* src, const int16_t* gains)
@@ -92,7 +92,7 @@ static void sample_mix8(int16_t* dst, const int16_t* src, const int16_t* gains)
     memcpy(dst, out, sizeof(out));
 }
 
-/* armN64: eight samples added with saturation */
+/* arqN64: eight samples added with saturation */
 static void sample_add8(int16_t* dst, const int16_t* src)
 {
     int16_t out[8];
@@ -358,7 +358,7 @@ void alist_envmix_exp(
             ramps[1].step = (exp_seq[1] - ramps[1].value) >> 3;
         }
 
-        /* armN64: the block's gains in turn, then its mixes, each in DMEM order (S only swaps samples
+        /* arqN64: the block's gains in turn, then its mixes, each in DMEM order (S only swaps samples
          * within it), the wet ones with aux only */
         int16_t samples[8], gains[4][8];
         for (x = 0; x < 8; ++x) {
@@ -515,7 +515,7 @@ void alist_envmix_lin(
     }
 
     count >>= 1;
-    /* armN64: eight samples at a time, as alist_envmix_exp does them */
+    /* arqN64: eight samples at a time, as alist_envmix_exp does them */
     for (k = 0; k + 8 <= count; k += 8) {
         int16_t samples[8], gains8[4][8];
         size_t x;
@@ -596,7 +596,7 @@ void alist_envmix_nead(
     while (count != 0) {
         size_t i;
         int16_t s[8], l[8], r[8], l2[8], r2[8];
-        /* armN64: in DMEM order (S only swaps samples within the eight), the samples taken first
+        /* arqN64: in DMEM order (S only swaps samples within the eight), the samples taken first
          * and each mix in turn */
         memcpy(s, in, sizeof(s));
         for(i = 0; i < 8; ++i) {
@@ -868,7 +868,7 @@ void alist_filter(
     int16_t outbuff[0x3c0];
     int16_t *outp = outbuff;
 
-    /* armN64: the tables and the last input as mupen64plus's word-swapped DRAM has them, halfword k
+    /* arqN64: the tables and the last input as mupen64plus's word-swapped DRAM has them, halfword k
      * being k ^ 1. */
     int16_t lutt6[8], lutt5[8], last[8];
     for (x = 0; x < 8; ++x) {

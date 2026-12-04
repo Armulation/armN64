@@ -1,6 +1,6 @@
-// armN64's stand-in for SPIRV-Tools' hex_float.h and bitutils.h (Apache-2.0 only), so a build stays
+// arqN64's stand-in for SPIRV-Tools' hex_float.h and bitutils.h (Apache-2.0 only), so a build stays
 // under the GPL-2.0: just what SpvBuilder.cpp uses, a float's value cast to a smaller float's bits,
-// rounding toward zero. armN64's shaders make no 16- or 8-bit float constants.
+// rounding toward zero. arqN64's shaders make no 16- or 8-bit float constants.
 //
 // Copyright (c) 2026 Magnominus
 // SPDX-License-Identifier: GPL-2.0-or-later

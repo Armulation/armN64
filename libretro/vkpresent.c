@@ -6,11 +6,11 @@
 
 #if defined(__has_include)
 #if __has_include(<vulkan/vulkan.h>)
-#define ARMN64_VULKAN 1
+#define ARQ_N64_VULKAN 1
 #endif
 #endif
 
-#ifndef ARMN64_VULKAN
+#ifndef ARQ_N64_VULKAN
 
 bool vkPresentAsk(retro_environment_t environment, struct retro_hw_render_callback* hw) {
 	return false;

@@ -2,17 +2,17 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
-// armN64 as a libretro core: a video field each run, the VI's picture, the AI's samples at
+// arqN64 as a libretro core: a video field each run, the VI's picture, the AI's samples at
 // 44.1 kHz, controller 1, and the cartridge's save memory. The GPU renderer draws in a GL context the
 // frontend shares with its own when it draws with GL (the picture is then put in its framebuffer),
 // else in one of the core's own, made current only while the core runs.
 #include "gles.h"
 #include "n64.h"
 #include "rdp.h"
-#ifdef ARMN64_VULKAN
+#ifdef ARQ_N64_VULKAN
 #include "vkgl.h"
 #include "libretro_vulkan.h"
-#ifdef ARMULATORS_APP_VULKAN
+#ifdef ARQULATORS_APP_VULKAN
 #include "vulkan-present.h"
 #endif
 #endif
@@ -145,141 +145,141 @@ static struct retro_core_option_v2_category optionCategories[] = {
 // Keys and values match saved configurations; labels are what the menu shows. showOptions hides
 // the options that do nothing with the others' values.
 static struct retro_core_option_v2_definition optionDefinitions[] = {
-	{ "armn64_accuracy", "Accuracy", NULL,
+	{ "arq_n64_accuracy", "Accuracy", NULL,
 	  "Fastest and Fast put speed first; Balanced runs each game's own audio code; Accurate is cycle-exact.",
 	  NULL, "system", { { "fle", "Fastest (FLE)" }, { "hle", "Fast (HLE)" }, { "mle", "Balanced (MLE)" }, { "lle", "Accurate (LLE)" }, { NULL, NULL } }, "hle" },
-	{ "armn64_overclock", "Overclock", NULL,
+	{ "arq_n64_overclock", "Overclock", NULL,
 	  "A faster CPU, RSP and RDP for less slowdown and shorter loading.",
 	  NULL, "system", { { "1", "Off" }, { "1.5", "1.5x" }, { "2", "2x" }, { "2.5", "2.5x" }, { "3", "3x" }, { "4", "4x" }, { NULL, NULL } }, "1" },
-	{ "armn64_frameskip", "Frame Skip", NULL,
+	{ "arq_n64_frameskip", "Frame Skip", NULL,
 	  "Skips drawing frames for full speed on slow devices. Auto: only when it falls behind.",
 	  NULL, "system", { { "disabled", "Off" }, { "auto", "Auto" }, { "enabled", "Every Other Frame" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_expansion", "Expansion Pak", NULL,
+	{ "arq_n64_expansion", "Expansion Pak", NULL,
 	  "The 4 MB memory add-on some games need or use for extras. Auto: on, except for retail games known not to use it. Off: as without one, for games and hacks that need that. Takes effect when the game restarts.",
 	  NULL, "system", { { "auto", "Auto" }, { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "auto" },
-	{ "armn64_cheat_game", "Game on Top", NULL,
+	{ "arq_n64_cheat_game", "Game on Top", NULL,
 	  "The game plugged in on top of the cheat cartridge (a GameShark or Action Replay), from the games beside it, those played last first. Takes effect when the game restarts.",
 	  NULL, "system", { { "none", "None" }, { NULL, NULL } }, "none" },
-	{ "armn64_cheat_button", "Cheat Cartridge Button", NULL,
+	{ "arq_n64_cheat_button", "Cheat Cartridge Button", NULL,
 	  "The controller button that presses the cheat cartridge's own button.",
 	  NULL, "input", { { "r3", "R3" }, { "l3", "L3" }, { "disabled", "Off" }, { NULL, NULL } }, "r3" },
-	{ "armn64_renderer", "Renderer", NULL,
+	{ "arq_n64_renderer", "Renderer", NULL,
 	  "GL: fastest, HD, not exact. Vulkan: GL's drawing done with Vulkan (RetroArch switches to its Vulkan video driver). CPU: exact, the choice on handhelds. GPU: exact, for desktop graphics cards, also HD. Switching to or from Vulkan takes effect when the game is opened again.",
 	  NULL, "video", { { "gl", "GL (Fast, HD)" }, { "vulkan", "Vulkan (Fast, HD)" }, { "gpu", "GPU (Exact, HD)" }, { "cpu", "CPU (Exact, Native)" }, { NULL, NULL } }, "gl" },
-	{ "armn64_resolution", "Resolution", NULL,
+	{ "arq_n64_resolution", "Resolution", NULL,
 	  "GL and GPU drawing resolution. Auto fits the display with GL and is Native with GPU (exact only at Native). GL draws high-resolution games at half (Resolution Scaling).",
 	  NULL, "video", { { "auto", "Auto" }, { "1", "Native" }, { "2", "2x" }, { "3", "3x" }, { "4", "4x" }, { "5", "5x" }, { "6", "6x" }, { "7", "7x" }, { "8", "8x" }, { NULL, NULL } }, "1" },
-	{ "armn64_gl_scaling", "Resolution Scaling", NULL,
+	{ "arq_n64_gl_scaling", "Resolution Scaling", NULL,
 	  "Fixed: Resolution counts from 320x240, so high-resolution games draw at half and every game comes out about as large. Internal: each game at the full Resolution of its own size, sharper in high-resolution games for up to four times the GPU work there. Auto stays Fixed.",
 	  NULL, "gl", { { "fixed", "Fixed (320x240)" }, { "internal", "Internal" }, { NULL, NULL } }, "fixed" },
-	{ "armn64_widescreen", "Widescreen", NULL,
+	{ "arq_n64_widescreen", "Widescreen", NULL,
 	  "16:9 and 16:10 draw more at the sides (Library graphics); things just off the 4:3 edges may be missing. Picture Only: for games' own wide modes.",
 	  NULL, "video", { { "disabled", "Off" }, { "16:9", "16:9" }, { "16:10", "16:10" }, { "16:9-picture", "16:9 Picture Only" }, { "16:10-picture", "16:10 Picture Only" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_aspect", "Aspect Ratio", NULL,
+	{ "arq_n64_aspect", "Aspect Ratio", NULL,
 	  "Fill 4:3 stretches the picture; TV 4:3 keeps a TV's borders; Square Pixels shows each pixel square.",
 	  NULL, "video", { { "fill", "Fill 4:3" }, { "tv", "TV 4:3" }, { "square", "Square Pixels" }, { NULL, NULL } }, "fill" },
-	{ "armn64_crop_overscan", "Crop Overscan", NULL,
+	{ "arq_n64_crop_overscan", "Crop Overscan", NULL,
 	  "Hides the picture's edges, as a TV's frame did. Custom: each side's own amount.",
 	  NULL, "video", { { "enabled", "On" }, { "disabled", "Off" }, { "custom", "Custom" }, { NULL, NULL } }, "enabled" },
-	{ "armn64_crop_top", "Crop Top", NULL, "With Crop Overscan Custom: the console's pixels hidden at the top.",
+	{ "arq_n64_crop_top", "Crop Top", NULL, "With Crop Overscan Custom: the console's pixels hidden at the top.",
 	  NULL, "video", { { "0", "0" }, { "2", "2" }, { "4", "4" }, { "6", "6" }, { "8", "8" }, { "10", "10" }, { "12", "12" }, { "16", "16" }, { "20", "20" }, { "24", "24" }, { NULL, NULL } }, "8" },
-	{ "armn64_crop_bottom", "Crop Bottom", NULL, "With Crop Overscan Custom: the console's pixels hidden at the bottom.",
+	{ "arq_n64_crop_bottom", "Crop Bottom", NULL, "With Crop Overscan Custom: the console's pixels hidden at the bottom.",
 	  NULL, "video", { { "0", "0" }, { "2", "2" }, { "4", "4" }, { "6", "6" }, { "8", "8" }, { "10", "10" }, { "12", "12" }, { "16", "16" }, { "20", "20" }, { "24", "24" }, { NULL, NULL } }, "8" },
-	{ "armn64_crop_left", "Crop Left", NULL, "With Crop Overscan Custom: the console's pixels hidden at the left.",
+	{ "arq_n64_crop_left", "Crop Left", NULL, "With Crop Overscan Custom: the console's pixels hidden at the left.",
 	  NULL, "video", { { "0", "0" }, { "2", "2" }, { "4", "4" }, { "6", "6" }, { "8", "8" }, { "10", "10" }, { "12", "12" }, { "16", "16" }, { "20", "20" }, { "24", "24" }, { NULL, NULL } }, "10" },
-	{ "armn64_crop_right", "Crop Right", NULL, "With Crop Overscan Custom: the console's pixels hidden at the right.",
+	{ "arq_n64_crop_right", "Crop Right", NULL, "With Crop Overscan Custom: the console's pixels hidden at the right.",
 	  NULL, "video", { { "0", "0" }, { "2", "2" }, { "4", "4" }, { "6", "6" }, { "8", "8" }, { "10", "10" }, { "12", "12" }, { "16", "16" }, { "20", "20" }, { "24", "24" }, { NULL, NULL } }, "10" },
-	{ "armn64_vi_filters", "TV Filters", NULL,
+	{ "arq_n64_vi_filters", "TV Filters", NULL,
 	  "The console's antialiasing and dither filters, as a TV showed them. Auto: on with Balanced and Accurate.",
 	  NULL, "video", { { "auto", "Auto" }, { "on", "On" }, { "off", "Off" }, { NULL, NULL } }, "auto" },
-	{ "armn64_gl_filter", "Texture Filtering", NULL,
+	{ "arq_n64_gl_filter", "Texture Filtering", NULL,
 	  "Console: the N64's own three-texel filter. Smooth: four texels, softer. Sharp: unfiltered, square texels.",
 	  NULL, "gl", { { "console", "Console" }, { "smooth", "Smooth" }, { "sharp", "Sharp" }, { NULL, NULL } }, "console" },
-	{ "armn64_gl_msaa", "Anti-Aliasing", NULL,
+	{ "arq_n64_gl_msaa", "Anti-Aliasing", NULL,
 	  "Smooths edges and closes hairline gaps between triangles. Costs GPU time.",
 	  NULL, "gl", { { "off", "Off" }, { "2", "2x" }, { "4", "4x" }, { "8", "8x" }, { NULL, NULL } }, "off" },
-	{ "armn64_gl_seal", "Seal Edges", NULL,
+	{ "arq_n64_gl_seal", "Seal Edges", NULL,
 	  "Opaque triangles reach half a pixel further, closing cracks the background shows through.",
 	  NULL, "gl", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_gl_shaders", "Shader Accuracy", NULL,
+	{ "arq_n64_gl_shaders", "Shader Accuracy", NULL,
 	  "Fast: simpler shaders for weak GPUs; colors and textures can differ slightly from the console.",
 	  NULL, "gl", { { "accurate", "Accurate" }, { "fast", "Fast" }, { NULL, NULL } }, "accurate" },
-	{ "armn64_gl_fb_effects", "Framebuffer Effects", NULL,
+	{ "arq_n64_gl_fb_effects", "Framebuffer Effects", NULL,
 	  "Fast: effects drawn from the picture (blurs, screen copies) use the last one in memory. Faster on some devices; may lag or glitch.",
 	  NULL, "gl", { { "exact", "Exact" }, { "fast", "Fast" }, { NULL, NULL } }, "exact" },
-	{ "armn64_gl_precompile", "Shader Precompile", NULL,
+	{ "arq_n64_gl_precompile", "Shader Precompile", NULL,
 	  "Builds the shaders a game used before as it starts, with a progress bar, for fewer stutters while playing.",
 	  NULL, "gl", { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "enabled" },
-	{ "armn64_stick_gate", "Octagonal Stick Gate", NULL,
+	{ "arq_n64_stick_gate", "Octagonal Stick Gate", NULL,
 	  "Shapes the stick's range like the N64 controller's octagonal gate instead of a circle.",
 	  NULL, "input", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_stick_deadzone", "Stick Deadzone", NULL,
+	{ "arq_n64_stick_deadzone", "Stick Deadzone", NULL,
 	  "Ignores the stick this close to its middle, for sticks that drift; past it the full range still reaches the full tilt.",
 	  NULL, "input", { { "0", "Off" }, { "5", "5%" }, { "10", "10%" }, { "15", "15%" }, { "20", "20%" }, { "25", "25%" }, { "30", "30%" }, { NULL, NULL } }, "0" },
-	{ "armn64_stick_sensitivity", "Stick Sensitivity", NULL,
+	{ "arq_n64_stick_sensitivity", "Stick Sensitivity", NULL,
 	  "Scales the stick, for sticks that reach further or less far than the N64's. Above 1x reaches the full tilt sooner.",
 	  NULL, "input", { { "50", "0.5x" }, { "60", "0.6x" }, { "70", "0.7x" }, { "80", "0.8x" }, { "90", "0.9x" }, { "100", "1.0x" }, { "110", "1.1x" }, { "120", "1.2x" }, { "130", "1.3x" }, { "140", "1.4x" }, { "150", "1.5x" }, { "160", "1.6x" }, { "170", "1.7x" }, { "180", "1.8x" }, { "190", "1.9x" }, { "200", "2.0x" }, { NULL, NULL } }, "100" },
-	{ "armn64_stick_calibration", "Stick Calibration", NULL,
+	{ "arq_n64_stick_calibration", "Stick Calibration", NULL,
 	  "Learns how far each controller's stick really reaches all the way round and evens it out to a full circle, under the Octagonal Stick Gate when that's on. Roll the stick slowly around its edge once.",
 	  NULL, "input", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_stick_calibration_reset", "Reset Stick Calibration", NULL,
+	{ "arq_n64_stick_calibration_reset", "Reset Stick Calibration", NULL,
 	  "Forgets what Stick Calibration learned, for another controller, and goes back to Off.",
 	  NULL, "input", { { "no", "Off" }, { "reset", "Reset" }, { NULL, NULL } }, "no" },
-	{ "armn64_face_c", "C Buttons on Face Buttons", NULL,
+	{ "arq_n64_face_c", "C Buttons on Face Buttons", NULL,
 	  "Holding R2, the face buttons press the C buttons in their places. Not with the stick swaps that use R2 or with Dual Controllers.",
 	  NULL, "input", { { "disabled", "Off" }, { "enabled", "R2 + Face Buttons" }, { NULL, NULL } }, "enabled" },
-	{ "armn64_control_swap", "Control Swap", NULL,
+	{ "arq_n64_control_swap", "Control Swap", NULL,
 	  "D-Pad / Left Stick: swaps the two (L1 is Z). Both Sticks: either stick moves the stick. Left / Right Stick: swaps the sticks (R2 is Z).",
 	  NULL, "input", { { "disabled", "Off" }, { "dpad", "D-Pad / Left Stick" }, { "both", "Both Sticks" }, { "sticks", "Left / Right Stick" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_swap_hotkeys", "Control Swap Hotkeys", NULL,
+	{ "arq_n64_swap_hotkeys", "Control Swap Hotkeys", NULL,
 	  "Player 1: Start or Select + D-pad switches D-Pad / Left Stick, + R3 Left / Right Stick; L3 + R3 switches Both Sticks.",
 	  NULL, "input", { { "start", "Start + D-Pad / R3, L3 + R3" }, { "select", "Select + D-Pad / R3, L3 + R3" }, { "disabled", "Off" }, { NULL, NULL } }, "start" },
-	{ "armn64_dual_controller", "Dual Controllers", NULL,
+	{ "arq_n64_dual_controller", "Dual Controllers", NULL,
 	  "Player 1's controller as two N64 controllers, one per hand, for two-controller game modes. Players 2 and 3 become 3 and 4.",
 	  NULL, "input", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_rumble", "Controller Rumble", NULL, "Shakes your controller when a player's Rumble Pak would (set the Pak under Controller Paks).",
+	{ "arq_n64_rumble", "Controller Rumble", NULL, "Shakes your controller when a player's Rumble Pak would (set the Pak under Controller Paks).",
 	  NULL, "input", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_pak1", "Player 1 Pak", NULL,
-	  "What is in controller 1's slot. Transfer Pak (on Restart): the Game Boy ROM in system/armN64/TransferPak1.",
+	{ "arq_n64_pak1", "Player 1 Pak", NULL,
+	  "What is in controller 1's slot. Transfer Pak (on Restart): the Game Boy ROM in system/arqN64/TransferPak1.",
 	  NULL, "paks", { { "memory", "Controller Pak" }, { "rumble", "Rumble Pak" }, { "transfer", "Transfer Pak" }, { "none", "None" }, { NULL, NULL } }, "memory" },
-	{ "armn64_pak2", "Player 2 Pak", NULL,
-	  "What is in controller 2's slot. Transfer Pak (on Restart): the Game Boy ROM in system/armN64/TransferPak2.",
+	{ "arq_n64_pak2", "Player 2 Pak", NULL,
+	  "What is in controller 2's slot. Transfer Pak (on Restart): the Game Boy ROM in system/arqN64/TransferPak2.",
 	  NULL, "paks", { { "memory", "Controller Pak" }, { "rumble", "Rumble Pak" }, { "transfer", "Transfer Pak" }, { "none", "None" }, { NULL, NULL } }, "memory" },
-	{ "armn64_pak3", "Player 3 Pak", NULL,
-	  "What is in controller 3's slot. Transfer Pak (on Restart): the Game Boy ROM in system/armN64/TransferPak3.",
+	{ "arq_n64_pak3", "Player 3 Pak", NULL,
+	  "What is in controller 3's slot. Transfer Pak (on Restart): the Game Boy ROM in system/arqN64/TransferPak3.",
 	  NULL, "paks", { { "memory", "Controller Pak" }, { "rumble", "Rumble Pak" }, { "transfer", "Transfer Pak" }, { "none", "None" }, { NULL, NULL } }, "memory" },
-	{ "armn64_pak4", "Player 4 Pak", NULL,
-	  "What is in controller 4's slot. Transfer Pak (on Restart): the Game Boy ROM in system/armN64/TransferPak4.",
+	{ "arq_n64_pak4", "Player 4 Pak", NULL,
+	  "What is in controller 4's slot. Transfer Pak (on Restart): the Game Boy ROM in system/arqN64/TransferPak4.",
 	  NULL, "paks", { { "memory", "Controller Pak" }, { "rumble", "Rumble Pak" }, { "transfer", "Transfer Pak" }, { "none", "None" }, { NULL, NULL } }, "memory" },
-	{ "armn64_pak1_card", "Player 1 Controller Pak", NULL,
+	{ "arq_n64_pak1_card", "Player 1 Controller Pak", NULL,
 	  "This Game's saves notes with the game; a Shared Pak is the same in every game, like a real one.",
 	  NULL, "paks", { { "game", "This Game's" }, { "1", "Shared Pak 1" }, { "2", "Shared Pak 2" }, { "3", "Shared Pak 3" }, { "4", "Shared Pak 4" },
 	                  { "5", "Shared Pak 5" }, { "6", "Shared Pak 6" }, { "7", "Shared Pak 7" }, { "8", "Shared Pak 8" }, { NULL, NULL } }, "game" },
-	{ "armn64_pak2_card", "Player 2 Controller Pak", NULL,
+	{ "arq_n64_pak2_card", "Player 2 Controller Pak", NULL,
 	  "This Game's saves notes with the game; a Shared Pak is the same in every game, like a real one.",
 	  NULL, "paks", { { "game", "This Game's" }, { "1", "Shared Pak 1" }, { "2", "Shared Pak 2" }, { "3", "Shared Pak 3" }, { "4", "Shared Pak 4" },
 	                  { "5", "Shared Pak 5" }, { "6", "Shared Pak 6" }, { "7", "Shared Pak 7" }, { "8", "Shared Pak 8" }, { NULL, NULL } }, "game" },
-	{ "armn64_pak3_card", "Player 3 Controller Pak", NULL,
+	{ "arq_n64_pak3_card", "Player 3 Controller Pak", NULL,
 	  "This Game's saves notes with the game; a Shared Pak is the same in every game, like a real one.",
 	  NULL, "paks", { { "game", "This Game's" }, { "1", "Shared Pak 1" }, { "2", "Shared Pak 2" }, { "3", "Shared Pak 3" }, { "4", "Shared Pak 4" },
 	                  { "5", "Shared Pak 5" }, { "6", "Shared Pak 6" }, { "7", "Shared Pak 7" }, { "8", "Shared Pak 8" }, { NULL, NULL } }, "game" },
-	{ "armn64_pak4_card", "Player 4 Controller Pak", NULL,
+	{ "arq_n64_pak4_card", "Player 4 Controller Pak", NULL,
 	  "This Game's saves notes with the game; a Shared Pak is the same in every game, like a real one.",
 	  NULL, "paks", { { "game", "This Game's" }, { "1", "Shared Pak 1" }, { "2", "Shared Pak 2" }, { "3", "Shared Pak 3" }, { "4", "Shared Pak 4" },
 	                  { "5", "Shared Pak 5" }, { "6", "Shared Pak 6" }, { "7", "Shared Pak 7" }, { "8", "Shared Pak 8" }, { NULL, NULL } }, "game" },
-	{ "armn64_pak_manager", "Controller Pak Manager", NULL,
+	{ "arq_n64_pak_manager", "Controller Pak Manager", NULL,
 	  "Open pauses the game to copy, delete, export, import and format the paks' notes. B closes it.",
 	  NULL, "paks", { { "closed", "Closed" }, { "open", "Open" }, { NULL, NULL } }, "closed" },
-	{ "armn64_gfx_rsp", "Graphics Microcode", NULL,
+	{ "arq_n64_gfx_rsp", "Graphics Microcode", NULL,
 	  "Library: the core's own copy of the graphics code, fast. Game's Own: the game's code on the RSP, exact but slower.",
 	  NULL, "advanced", { { "library", "Library" }, { "rsp", "Game's Own" }, { NULL, NULL } }, "library" },
-	{ "armn64_hle_timing", "Graphics Task Timing", NULL,
+	{ "arq_n64_hle_timing", "Graphics Task Timing", NULL,
 	  "With Library graphics. Short: graphics tasks finish sooner; some games then draw more frames than on a console.",
 	  NULL, "advanced", { { "console", "Console" }, { "short", "Short" }, { NULL, NULL } }, "console" },
-	{ "armn64_rsp_thread", "Threaded RSP", NULL,
+	{ "arq_n64_rsp_thread", "Threaded RSP", NULL,
 	  "With Fast. Runs the RSP on a core of its own: faster for some games.",
 	  NULL, "advanced", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
-	{ "armn64_rdp_threads", "Renderer Threads", NULL,
+	{ "arq_n64_rdp_threads", "Renderer Threads", NULL,
 	  "With the CPU renderer. Cores drawing beside the emulation; Auto takes up to 3.",
 	  NULL, "advanced", { { "auto", "Auto" }, { "0", "None" }, { "1", "1" }, { "2", "2" }, { "3", "3" }, { NULL, NULL } }, "auto" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
@@ -289,12 +289,12 @@ static struct retro_core_options_v2 coreOptions = { optionCategories, optionDefi
 
 static void logMessage(enum retro_log_level level, const char* message) {
 	if (logPrintf) {
-		logPrintf(level, "[armN64] %s\n", message);
+		logPrintf(level, "[arqN64] %s\n", message);
 	}
 }
 
 static const char* accuracy(void) {
-	const char* value = optionValue(environment, "armn64_accuracy");
+	const char* value = optionValue(environment, "arq_n64_accuracy");
 	return value && (!strcmp(value, "fle") || !strcmp(value, "mle") || !strcmp(value, "lle")) ? value : "hle";
 }
 
@@ -312,7 +312,7 @@ static bool loadedVulkan, rendererTold;
 // The renderer the option picks (GL for a value from before Auto went, and for Vulkan, which is GL's
 // drawing done with Vulkan).
 static const char* renderer(void) {
-	const char* value = optionValue(environment, "armn64_renderer");
+	const char* value = optionValue(environment, "arq_n64_renderer");
 	if (value && (!strcmp(value, "gpu") || !strcmp(value, "cpu"))) {
 		return value;
 	}
@@ -327,7 +327,7 @@ static void chooseRenderer(void) {
 }
 
 static const char* overclock(void) {
-	const char* value = optionValue(environment, "armn64_overclock");
+	const char* value = optionValue(environment, "arq_n64_overclock");
 	return value ? value : "1";
 }
 
@@ -339,34 +339,34 @@ static bool showOptions(void) {
 	// the menu is open).
 	optionsForget();
 	bool const hle = highLevel(), gl = !strcmp(renderer(), "gl"), gpu = !strcmp(renderer(), "gpu");
-	bool const custom = optionIs(environment, "armn64_crop_overscan", "custom");
+	bool const custom = optionIs(environment, "arq_n64_crop_overscan", "custom");
 	struct {
 		const char* key;
 		bool shown;
 	} const options[] = {
-		{ "armn64_resolution", gl || gpu },
-		{ "armn64_gl_scaling", gl },
-		{ "armn64_crop_top", custom },
-		{ "armn64_crop_bottom", custom },
-		{ "armn64_crop_left", custom },
-		{ "armn64_crop_right", custom },
-		{ "armn64_gl_fb_effects", gl },
-		{ "armn64_gl_filter", gl },
-		{ "armn64_gl_precompile", gl },
-		{ "armn64_gl_shaders", gl },
-		{ "armn64_gl_msaa", gl },
-		{ "armn64_gl_seal", gl },
-		{ "armn64_vi_filters", !gl },
-		{ "armn64_gfx_rsp", true },
-		{ "armn64_hle_timing", !optionIs(environment, "armn64_gfx_rsp", "rsp") },
-		{ "armn64_rsp_thread", hle },
-		{ "armn64_rdp_threads", !strcmp(renderer(), "cpu") },
-		{ "armn64_pak1_card", optionIs(environment, "armn64_pak1", "memory") || !optionValue(environment, "armn64_pak1") },
-		{ "armn64_pak2_card", optionIs(environment, "armn64_pak2", "memory") || !optionValue(environment, "armn64_pak2") },
-		{ "armn64_pak3_card", optionIs(environment, "armn64_pak3", "memory") || !optionValue(environment, "armn64_pak3") },
-		{ "armn64_pak4_card", optionIs(environment, "armn64_pak4", "memory") || !optionValue(environment, "armn64_pak4") },
-		{ "armn64_cheat_game", cheatCart },
-		{ "armn64_cheat_button", cheatCart },
+		{ "arq_n64_resolution", gl || gpu },
+		{ "arq_n64_gl_scaling", gl },
+		{ "arq_n64_crop_top", custom },
+		{ "arq_n64_crop_bottom", custom },
+		{ "arq_n64_crop_left", custom },
+		{ "arq_n64_crop_right", custom },
+		{ "arq_n64_gl_fb_effects", gl },
+		{ "arq_n64_gl_filter", gl },
+		{ "arq_n64_gl_precompile", gl },
+		{ "arq_n64_gl_shaders", gl },
+		{ "arq_n64_gl_msaa", gl },
+		{ "arq_n64_gl_seal", gl },
+		{ "arq_n64_vi_filters", !gl },
+		{ "arq_n64_gfx_rsp", true },
+		{ "arq_n64_hle_timing", !optionIs(environment, "arq_n64_gfx_rsp", "rsp") },
+		{ "arq_n64_rsp_thread", hle },
+		{ "arq_n64_rdp_threads", !strcmp(renderer(), "cpu") },
+		{ "arq_n64_pak1_card", optionIs(environment, "arq_n64_pak1", "memory") || !optionValue(environment, "arq_n64_pak1") },
+		{ "arq_n64_pak2_card", optionIs(environment, "arq_n64_pak2", "memory") || !optionValue(environment, "arq_n64_pak2") },
+		{ "arq_n64_pak3_card", optionIs(environment, "arq_n64_pak3", "memory") || !optionValue(environment, "arq_n64_pak3") },
+		{ "arq_n64_pak4_card", optionIs(environment, "arq_n64_pak4", "memory") || !optionValue(environment, "arq_n64_pak4") },
+		{ "arq_n64_cheat_game", cheatCart },
+		{ "arq_n64_cheat_button", cheatCart },
 	};
 	bool changed = false;
 	for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); ++i) {
@@ -384,7 +384,7 @@ static bool showOptions(void) {
 // The GL renderer's scale: the option's, or with Auto the most times a 320x240 picture fits the
 // connected display (from DRM's modes), up to 8.
 static int glScale(void) {
-	const char* value = optionValue(environment, "armn64_resolution");
+	const char* value = optionValue(environment, "arq_n64_resolution");
 	if (value && *value >= '1' && *value <= '8') {
 		return *value - '0';
 	}
@@ -431,7 +431,7 @@ static size_t stateSize;
 
 // N64_EXPANSION by the option: 0 off, 1 on, auto by the cartridge (pifBoot).
 static const char* expansionSetting(void) {
-	return optionIs(environment, "armn64_expansion", "disabled") ? "0" : optionIs(environment, "armn64_expansion", "enabled") ? "1" : "auto";
+	return optionIs(environment, "arq_n64_expansion", "disabled") ? "0" : optionIs(environment, "arq_n64_expansion", "enabled") ? "1" : "auto";
 }
 
 // The emulator's settings, from the core's options; the recompilers are always on.
@@ -449,7 +449,7 @@ static const char* settings(const char* name) {
 	}
 	if (!strcmp(name, "N64_GPU_SCALE")) {
 		// GPU: Native unless a resolution is chosen (Auto keeps it exact).
-		const char* value = optionValue(environment, "armn64_resolution");
+		const char* value = optionValue(environment, "arq_n64_resolution");
 		scale[0] = !strcmp(renderer(), "gpu") && value && *value >= '1' && *value <= '8' ? *value : '1';
 		return scale;
 	}
@@ -459,18 +459,18 @@ static const char* settings(const char* name) {
 	}
 	if (!strcmp(name, "N64_GL_SCALING")) {
 		// Auto's scale fits the display counting from 320x240.
-		return optionIs(environment, "armn64_gl_scaling", "internal") && !optionIs(environment, "armn64_resolution", "auto") ? "internal" : "fixed";
+		return optionIs(environment, "arq_n64_gl_scaling", "internal") && !optionIs(environment, "arq_n64_resolution", "auto") ? "internal" : "fixed";
 	}
-	// Compiled GPU programs in system/armN64/cache.
+	// Compiled GPU programs in system/arqN64/cache.
 	if (!strcmp(name, "N64_SHADER_CACHE")) {
 		static char cache[4096];
 		const char* system = NULL;
 		if (!environment(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) || !system) {
 			return NULL;
 		}
-		snprintf(cache, sizeof(cache), "%s/armN64", system);
+		snprintf(cache, sizeof(cache), "%s/arqN64", system);
 		mkdir(cache, 0755);
-		snprintf(cache, sizeof(cache), "%s/armN64/cache", system);
+		snprintf(cache, sizeof(cache), "%s/arqN64/cache", system);
 		mkdir(cache, 0755);
 		return cache;
 	}
@@ -492,43 +492,43 @@ static const char* settings(const char* name) {
 		return (hwWanted && !strcmp(renderer(), "gpu")) || viInContext ? "1" : "0";
 	}
 	if (!strcmp(name, "N64_GFX_RSP")) {
-		return optionIs(environment, "armn64_gfx_rsp", "rsp") ? "1" : "0";
+		return optionIs(environment, "arq_n64_gfx_rsp", "rsp") ? "1" : "0";
 	}
 	if (!strcmp(name, "N64_HLE_TIMING")) {
-		return optionIs(environment, "armn64_hle_timing", "short") ? "short" : "console";
+		return optionIs(environment, "arq_n64_hle_timing", "short") ? "short" : "console";
 	}
 	if (!strcmp(name, "N64_RSP_THREAD")) {
-		return optionIs(environment, "armn64_rsp_thread", "enabled") ? "1" : "0";
+		return optionIs(environment, "arq_n64_rsp_thread", "enabled") ? "1" : "0";
 	}
 	if (!strcmp(name, "N64_GL_FB_EFFECTS")) {
-		return optionIs(environment, "armn64_gl_fb_effects", "fast") ? "fast" : "exact";
+		return optionIs(environment, "arq_n64_gl_fb_effects", "fast") ? "fast" : "exact";
 	}
 	if (!strcmp(name, "N64_GL_MSAA")) {
-		const char* v = optionValue(environment, "armn64_gl_msaa");
+		const char* v = optionValue(environment, "arq_n64_gl_msaa");
 		return v && strcmp(v, "off") ? v : "0";
 	}
 	if (!strcmp(name, "N64_WIDESCREEN")) {
-		const char* v = optionValue(environment, "armn64_widescreen");
+		const char* v = optionValue(environment, "arq_n64_widescreen");
 		return v && strcmp(v, "disabled") ? v : "0";
 	}
 	if (!strcmp(name, "N64_GL_FILTER")) {
-		const char* v = optionValue(environment, "armn64_gl_filter");
+		const char* v = optionValue(environment, "arq_n64_gl_filter");
 		return v ? v : "console";
 	}
 	if (!strcmp(name, "N64_GL_SEAL")) {
-		return optionIs(environment, "armn64_gl_seal", "enabled") ? "1" : "0";
+		return optionIs(environment, "arq_n64_gl_seal", "enabled") ? "1" : "0";
 	}
 	if (!strcmp(name, "N64_GL_SHADERS")) {
-		return optionIs(environment, "armn64_gl_shaders", "fast") ? "fast" : "accurate";
+		return optionIs(environment, "arq_n64_gl_shaders", "fast") ? "fast" : "accurate";
 	}
 	if (!strcmp(name, "N64_GL_PRECOMPILE")) {
-		return optionIs(environment, "armn64_gl_precompile", "enabled") ? "2" : "0";
+		return optionIs(environment, "arq_n64_gl_precompile", "enabled") ? "2" : "0";
 	}
 	if (!strcmp(name, "N64_FRAMESKIP")) {
-		return optionIs(environment, "armn64_frameskip", "auto") ? "2" : optionIs(environment, "armn64_frameskip", "enabled") ? "1" : "0";
+		return optionIs(environment, "arq_n64_frameskip", "auto") ? "2" : optionIs(environment, "arq_n64_frameskip", "enabled") ? "1" : "0";
 	}
 	if (!strcmp(name, "N64_RDP_THREADS")) {
-		const char* value = optionValue(environment, "armn64_rdp_threads");
+		const char* value = optionValue(environment, "arq_n64_rdp_threads");
 		if (value && strcmp(value, "auto")) {
 			return value;
 		}
@@ -576,7 +576,7 @@ unsigned retro_api_version(void) {
 }
 
 void retro_get_system_info(struct retro_system_info* info) {
-	*info = (struct retro_system_info) { "armN64", "1.5", "n64|z64|v64|ndd", false, false };
+	*info = (struct retro_system_info) { "arqN64", "1.5", "n64|z64|v64|ndd", false, false };
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
@@ -641,7 +641,7 @@ static uint8_t* readFile(const char* path, size_t* size) {
 }
 
 // A machine running the game loaded, from power-on.
-// The Game Boy cartridges in Transfer Paks: the first .gb or .gbc in system/armN64/TransferPak<port>,
+// The Game Boy cartridges in Transfer Paks: the first .gb or .gbc in system/arqN64/TransferPak<port>,
 // and its save RAM as the .sav of the same name there.
 static char gbSavePath[4][4096];
 
@@ -652,12 +652,12 @@ static void transferPaksLoad(struct N64* n) {
 	}
 	for (int port = 0; port < 4; ++port) {
 		char key[16], dir[4096];
-		snprintf(key, sizeof(key), "armn64_pak%d", port + 1);
+		snprintf(key, sizeof(key), "arq_n64_pak%d", port + 1);
 		gbSavePath[port][0] = 0;
 		if (!optionIs(environment, key, "transfer")) {
 			continue;
 		}
-		snprintf(dir, sizeof(dir), "%s/armN64/TransferPak%d", system, port + 1);
+		snprintf(dir, sizeof(dir), "%s/arqN64/TransferPak%d", system, port + 1);
 		DIR* d = opendir(dir);
 		struct dirent* e;
 		while (d && (e = readdir(d))) {
@@ -809,7 +809,7 @@ static void hwDestroy(void) {
 	hwReady = false;
 }
 
-#ifdef ARMN64_VULKAN
+#ifdef ARQ_N64_VULKAN
 // The frontend's Vulkan device: the GL renderer's GL done on it (vkgl.c), the picture handed over
 // with set_image.
 static const struct retro_hw_render_interface_vulkan* vulkan;
@@ -845,9 +845,9 @@ static void vulkanReset(void) {
 		                       vulkan->get_instance_proc_addr, vulkan->get_device_proc_addr, vulkan->handle,
 		                       vulkan->lock_queue ? vulkanLock : NULL, vulkan->unlock_queue ? vulkanUnlock : NULL,
 		                       vulkanSyncIndex, vulkanSyncIndexMask, vulkan->wait_sync_index ? vulkanWaitSyncIndex : NULL, VK_FORMAT_UNDEFINED, NULL };
-#ifdef ARMULATORS_APP_VULKAN
+#ifdef ARQULATORS_APP_VULKAN
 	fe.preferredPictureFormat = VK_FORMAT_B8G8R8A8_UNORM;
-	environment(ARMULATORS_ENVIRONMENT_VULKAN_SHARING, &fe.sharing);
+	environment(ARQULATORS_ENVIRONMENT_VULKAN_SHARING, &fe.sharing);
 #endif
 	char error[256] = "";
 	if (!vkglCreate(&fe, error, sizeof(error))) {
@@ -874,7 +874,7 @@ static void vulkanDestroy(void) {
 // The frontend's device made here (when the frontend lets the core make it), with what vkgl draws
 // better with that the GPU has.
 static const VkApplicationInfo* vulkanApplication(void) {
-	static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "armN64", 1, "armN64", 1, VK_API_VERSION_1_1 };
+	static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "arqN64", 1, "arqN64", 1, VK_API_VERSION_1_1 };
 	return &app;
 }
 
@@ -891,7 +891,7 @@ static bool vulkanDevice(struct retro_vulkan_context* context, VkInstance instan
 static bool askVulkanContext(void) {
 	unsigned preferred = RETRO_HW_CONTEXT_NONE;
 	environment(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
-	if (strcmp(renderer(), "gl") || (!optionIs(environment, "armn64_renderer", "vulkan") && preferred != RETRO_HW_CONTEXT_VULKAN)) {
+	if (strcmp(renderer(), "gl") || (!optionIs(environment, "arq_n64_renderer", "vulkan") && preferred != RETRO_HW_CONTEXT_VULKAN)) {
 		return false;
 	}
 	hw = (struct retro_hw_render_callback) { 0 };
@@ -1026,14 +1026,14 @@ struct Crop {
 // The pixels hidden at each side of a picture made at k times its size (Crop Overscan): a thirtieth
 // of the picture each side, or each side's own amount with Custom.
 static struct Crop overscan(int width, int height, int k) {
-	if (optionIs(environment, "armn64_crop_overscan", "disabled")) {
+	if (optionIs(environment, "arq_n64_crop_overscan", "disabled")) {
 		return (struct Crop) { 0, 0, 0, 0 };
 	}
-	if (!optionIs(environment, "armn64_crop_overscan", "custom")) {
+	if (!optionIs(environment, "arq_n64_crop_overscan", "custom")) {
 		int const x = width / k / 30 * k, y = height / k / 30 * k;
 		return (struct Crop) { x, y, x, y };
 	}
-	static const char* const keys[4] = { "armn64_crop_left", "armn64_crop_top", "armn64_crop_right", "armn64_crop_bottom" };
+	static const char* const keys[4] = { "arq_n64_crop_left", "arq_n64_crop_top", "arq_n64_crop_right", "arq_n64_crop_bottom" };
 	int side[4];
 	for (int i = 0; i < 4; ++i) {
 		const char* v = optionValue(environment, keys[i]);
@@ -1050,7 +1050,7 @@ static struct Crop overscan(int width, int height, int k) {
 // core's GL context (top row first); 0 when there is none.
 static unsigned frontendFramebuffer(int width, int height, bool* flip) {
 	*flip = !vkFrontend;
-#ifdef ARMN64_VULKAN
+#ifdef ARQ_N64_VULKAN
 	if (vulkanContext) {
 		*flip = false;
 		return vkglFrontendFramebuffer(width, height);
@@ -1062,7 +1062,7 @@ static unsigned frontendFramebuffer(int width, int height, bool* flip) {
 // The picture drawn to the frontend's framebuffer goes out (with Vulkan, its image handed over).
 static void frontendShow(unsigned width, unsigned height) {
 	bool given = true;
-#ifdef ARMN64_VULKAN
+#ifdef ARQ_N64_VULKAN
 	if (vulkanContext) {
 		// (the frontend keeps the pointer and reads it when it draws the frame, after retro_run)
 		static struct retro_vulkan_image image;
@@ -1239,7 +1239,7 @@ static void cheatGamesOffer(const char* cartPath) {
 	gamesFree(cheatGames, cheatGameCount);
 	cheatGameCount = gamesBeside(cartPath, saveDirectory, cheatGames, CHEAT_GAMES);
 	for (size_t i = 0; optionDefinitions[i].key; ++i) {
-		if (strcmp(optionDefinitions[i].key, "armn64_cheat_game")) {
+		if (strcmp(optionDefinitions[i].key, "arq_n64_cheat_game")) {
 			continue;
 		}
 		struct retro_core_option_value* values = optionDefinitions[i].values;
@@ -1261,7 +1261,7 @@ static void cheatTopLoad(void) {
 	game = NULL;
 	gameSize = 0;
 	topSavePath[0] = '\0';
-	const char* const chosen = optionValue(environment, "armn64_cheat_game");
+	const char* const chosen = optionValue(environment, "arq_n64_cheat_game");
 	for (size_t g = 0; chosen && g < cheatGameCount; ++g) {
 		const char* slash = strrchr(cheatGames[g].path, '/');
 		if (strcmp(chosen, slash ? slash + 1 : cheatGames[g].path)) {
@@ -1330,9 +1330,9 @@ bool retro_load_game(const struct retro_game_info* info) {
 	showOptions();
 	// The Vulkan renderer when it's the option; a GL frontend's context; with a Vulkan frontend, a GL
 	// context of the core's own for its pictures, else the Vulkan renderer.
-	loadedVulkan = optionIs(environment, "armn64_renderer", "vulkan");
+	loadedVulkan = optionIs(environment, "arq_n64_renderer", "vulkan");
 	rendererTold = false;
-#ifdef ARMN64_VULKAN
+#ifdef ARQ_N64_VULKAN
 	vulkanContext = loadedVulkan && askVulkanContext();
 #endif
 	contextGiven = vulkanContext || askHardwareContext();
@@ -1342,7 +1342,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 		ownContext = preferred == RETRO_HW_CONTEXT_VULKAN || preferred == RETRO_HW_CONTEXT_NONE;
 		hw.context_type = RETRO_HW_CONTEXT_NONE;
 		contextGiven = vkFrontend = preferred == RETRO_HW_CONTEXT_VULKAN && askVulkanPresent();
-#ifdef ARMN64_VULKAN
+#ifdef ARQ_N64_VULKAN
 		if (!contextGiven && preferred == RETRO_HW_CONTEXT_VULKAN) {
 			contextGiven = vulkanContext = askVulkanContext();
 		}
@@ -1405,13 +1405,13 @@ bool retro_load_game(const struct retro_game_info* info) {
 	environment(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, machine->skip.automatic ? &bufferStatus : NULL);
 	bool achievements = true;
 	environment(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, &achievements);
-	// What Stick Calibration learned, in system/armN64/sticks.txt.
+	// What Stick Calibration learned, in system/arqN64/sticks.txt.
 	const char* system = NULL;
 	char sticks[4096];
 	if (environment(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) && system) {
-		snprintf(sticks, sizeof(sticks), "%s/armN64", system);
+		snprintf(sticks, sizeof(sticks), "%s/arqN64", system);
 		mkdir(sticks, 0755);
-		snprintf(sticks, sizeof(sticks), "%s/armN64/sticks.txt", system);
+		snprintf(sticks, sizeof(sticks), "%s/arqN64/sticks.txt", system);
 		stickCalibrationLoad(sticks);
 	}
 	return true;
@@ -1477,11 +1477,11 @@ void retro_reset(void) {
 // each way; or with the octagonal gate, the input's circle stretched to the gate's octagon (85
 // across, corners at 69, 69) and kept inside it.
 static void stick(int ix, int iy, bool gate, int* x, int* y) {
-	const char* sensitivity = optionValue(environment, "armn64_stick_sensitivity");
+	const char* sensitivity = optionValue(environment, "arq_n64_stick_sensitivity");
 	double const k = sensitivity ? atoi(sensitivity) / 100.0 : 1;
 	double dx = ix / 32768.0, dy = iy / 32768.0;
 	// The deadzone, round, and the rest of the range stretched to the full tilt.
-	const char* deadzone = optionValue(environment, "armn64_stick_deadzone");
+	const char* deadzone = optionValue(environment, "arq_n64_stick_deadzone");
 	double const dz = deadzone ? atoi(deadzone) / 100.0 : 0, length = sqrt(dx * dx + dy * dy);
 	if (dz > 0) {
 		double const scale = length <= dz ? 0 : (length - dz) / (1 - dz) / length;
@@ -1517,8 +1517,8 @@ static int startFields, startPulse;
 static bool startUsed;
 
 static void swapHotkeys(void) {
-	startCombo = optionIs(environment, "armn64_swap_hotkeys", "start") || !optionValue(environment, "armn64_swap_hotkeys");
-	selectCombo = optionIs(environment, "armn64_swap_hotkeys", "select");
+	startCombo = optionIs(environment, "arq_n64_swap_hotkeys", "start") || !optionValue(environment, "arq_n64_swap_hotkeys");
+	selectCombo = optionIs(environment, "arq_n64_swap_hotkeys", "select");
 	bool const start = startCombo && inputState(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START);
 	selectHeld = selectCombo && inputState(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT);
 	startPulse -= startPulse > 0;
@@ -1552,8 +1552,8 @@ static void swapHotkeys(void) {
 	static bool held[3];
 	for (int i = 0; i < 3; ++i) {
 		if (down[i] && !held[i]) {
-			bool const now = !optionIs(environment, "armn64_control_swap", swaps[i].value);
-			struct retro_variable set = { "armn64_control_swap", now ? swaps[i].value : "disabled" };
+			bool const now = !optionIs(environment, "arq_n64_control_swap", swaps[i].value);
+			struct retro_variable set = { "arq_n64_control_swap", now ? swaps[i].value : "disabled" };
 			environment(RETRO_ENVIRONMENT_SET_VARIABLE, &set);
 			optionsForget();
 			notify(now ? swaps[i].message : "Control Swap: Off");
@@ -1587,7 +1587,7 @@ enum { HAND_BOTH, HAND_LEFT, HAND_RIGHT };
 static void readStick(unsigned port, unsigned index, int* x, int* y) {
 	*x = inputState(port, RETRO_DEVICE_ANALOG, index, RETRO_DEVICE_ID_ANALOG_X);
 	*y = inputState(port, RETRO_DEVICE_ANALOG, index, RETRO_DEVICE_ID_ANALOG_Y);
-	if (optionIs(environment, "armn64_stick_calibration", "enabled")) {
+	if (optionIs(environment, "arq_n64_stick_calibration", "enabled")) {
 		stickCalibrate(port, index, x, y);
 	}
 }
@@ -1595,15 +1595,15 @@ static void readStick(unsigned port, unsigned index, int* x, int* y) {
 // A controller as the PIF reads it from a frontend port: the buttons in the top half, then the
 // stick's X and Y. With Dual Controllers, the left or right hand's half of player 1's.
 static uint32_t readController(unsigned port, int hand) {
-	bool const swapDpad = optionIs(environment, "armn64_control_swap", "dpad"), swapShoulders = swapDpad;
+	bool const swapDpad = optionIs(environment, "arq_n64_control_swap", "dpad"), swapShoulders = swapDpad;
 	// Left / Right Stick (not with Dual Controllers, where each hand has its own): the right stick as
 	// the control stick, the left as the C buttons, and Z on R2, beside it.
-	bool const swapSticks = hand == HAND_BOTH && optionIs(environment, "armn64_control_swap", "sticks");
+	bool const swapSticks = hand == HAND_BOTH && optionIs(environment, "arq_n64_control_swap", "sticks");
 	unsigned const mainStick = swapSticks ? RETRO_DEVICE_INDEX_ANALOG_RIGHT : RETRO_DEVICE_INDEX_ANALOG_LEFT;
 	unsigned const cStick = swapSticks ? RETRO_DEVICE_INDEX_ANALOG_LEFT : RETRO_DEVICE_INDEX_ANALOG_RIGHT;
 	// Both Sticks: the two added together as the control stick, and no C buttons from either.
-	bool const bothSticks = hand == HAND_BOTH && optionIs(environment, "armn64_control_swap", "both");
-	bool const gate = optionIs(environment, "armn64_stick_gate", "enabled");
+	bool const bothSticks = hand == HAND_BOTH && optionIs(environment, "arq_n64_control_swap", "both");
+	bool const gate = optionIs(environment, "arq_n64_stick_gate", "enabled");
 	int const z = swapShoulders ? RETRO_DEVICE_ID_JOYPAD_L : swapSticks ? RETRO_DEVICE_ID_JOYPAD_R2 : RETRO_DEVICE_ID_JOYPAD_L2;
 	int const l = swapShoulders ? RETRO_DEVICE_ID_JOYPAD_L2 : RETRO_DEVICE_ID_JOYPAD_L;
 	#define PRESSED(id) pressed(port, (id))
@@ -1634,7 +1634,7 @@ static uint32_t readController(unsigned port, int hand) {
 	}
 	// C Buttons on Face Buttons: with R2 held, the face buttons as the C buttons in their places, and
 	// not A and B. Otherwise east and north are C-Down and C-Left.
-	if (hand == HAND_BOTH && !swapSticks && !bothSticks && optionIs(environment, "armn64_face_c", "enabled") && PRESSED(RETRO_DEVICE_ID_JOYPAD_R2)) {
+	if (hand == HAND_BOTH && !swapSticks && !bothSticks && optionIs(environment, "arq_n64_face_c", "enabled") && PRESSED(RETRO_DEVICE_ID_JOYPAD_R2)) {
 		state &= ~(3u << 30);
 		state |= (PRESSED(RETRO_DEVICE_ID_JOYPAD_X) ? 1u << 19 : 0) | (PRESSED(RETRO_DEVICE_ID_JOYPAD_B) ? 1u << 18 : 0) |
 		         (PRESSED(RETRO_DEVICE_ID_JOYPAD_Y) ? 1u << 17 : 0) | (PRESSED(RETRO_DEVICE_ID_JOYPAD_A) ? 1u << 16 : 0);
@@ -1681,19 +1681,19 @@ static uint32_t readMouse(unsigned port) {
 static void readPorts(void) {
 	swapHotkeys();
 	// With Dual Controllers, player 1 holds controllers 1 and 2, and the other players move up one.
-	bool const dual = optionIs(environment, "armn64_dual_controller", "enabled");
+	bool const dual = optionIs(environment, "arq_n64_dual_controller", "enabled");
 	bool shake[4] = { false };
 	for (unsigned port = 0; port < 4; ++port) {
 		unsigned const from = !dual ? port : port < 2 ? 0 : port - 1;
 		unsigned const device = devices[from] & RETRO_DEVICE_MASK;
 		machine->plugged[port] = device == RETRO_DEVICE_MOUSE ? PLUG_MOUSE : device == RETRO_DEVICE_NONE ? PLUG_NONE : PLUG_CONTROLLER;
 		char key[16];
-		snprintf(key, sizeof(key), "armn64_pak%u", port + 1);
+		snprintf(key, sizeof(key), "arq_n64_pak%u", port + 1);
 		machine->pak[port] = optionIs(environment, key, "rumble") ? PAK_RUMBLE : optionIs(environment, key, "transfer") ? PAK_TRANSFER :
 		                     optionIs(environment, key, "none") ? PAK_NONE : PAK_MEMORY;
 		int const hand = !dual || port > 1 ? HAND_BOTH : port ? HAND_RIGHT : HAND_LEFT;
 		machine->pad[port] = machine->plugged[port] == PLUG_MOUSE ? readMouse(from) : machine->plugged[port] ? readController(from, hand) : 0;
-		shake[from] |= machine->pak[port] == PAK_RUMBLE && machine->rumble[port] && optionIs(environment, "armn64_rumble", "enabled");
+		shake[from] |= machine->pak[port] == PAK_RUMBLE && machine->rumble[port] && optionIs(environment, "arq_n64_rumble", "enabled");
 	}
 	for (unsigned port = 0; port < 4; ++port) {
 		if (setRumble && shake[port] != rumbling[port]) {
@@ -1741,15 +1741,15 @@ static void playAudio(void) {
 
 // The picture's size and shape to the frontend when either changes.
 static void setGeometry(int width, int height) {
-	float aspect = optionIs(environment, "armn64_aspect", "tv")       ? n64TvAspect(machine)
-	               : optionIs(environment, "armn64_aspect", "square") ? (float) width / (float) height
+	float aspect = optionIs(environment, "arq_n64_aspect", "tv")       ? n64TvAspect(machine)
+	               : optionIs(environment, "arq_n64_aspect", "square") ? (float) width / (float) height
 	                                                                  : 4.0f / 3.0f;
 	// Widescreen: the picture drawn that much wider (with the built-in graphics), or a game's own
 	// code drawing it so (Picture Only).
 	bool const library = machine && !machine->gfxRsp;
-	if (optionIs(environment, "armn64_widescreen", "16:9-picture") || (library && optionIs(environment, "armn64_widescreen", "16:9"))) {
+	if (optionIs(environment, "arq_n64_widescreen", "16:9-picture") || (library && optionIs(environment, "arq_n64_widescreen", "16:9"))) {
 		aspect *= 4.0f / 3;
-	} else if (optionIs(environment, "armn64_widescreen", "16:10-picture") || (library && optionIs(environment, "armn64_widescreen", "16:10"))) {
+	} else if (optionIs(environment, "arq_n64_widescreen", "16:10-picture") || (library && optionIs(environment, "arq_n64_widescreen", "16:10"))) {
 		aspect *= 1.2f;
 	}
 	if (width != pictureWidth || height != pictureHeight || aspect != pictureAspect) {
@@ -1779,12 +1779,12 @@ static bool pakManager(bool shared) {
 	int cards[4];
 	for (int port = 0; port < 4; ++port) {
 		char key[24];
-		snprintf(key, sizeof(key), "armn64_pak%d_card", port + 1);
+		snprintf(key, sizeof(key), "arq_n64_pak%d_card", port + 1);
 		const char* value = optionValue(environment, key);
 		cards[port] = value && value[0] >= '1' && value[0] <= '8' ? value[0] - '0' : 0;
 	}
 	paksPlug(machine, cards);
-	bool const asked = optionIs(environment, "armn64_pak_manager", "open");
+	bool const asked = optionIs(environment, "arq_n64_pak_manager", "open");
 	if (asked && !pakManagerAsked) {
 		paksManagerOpen();
 	}
@@ -1796,7 +1796,7 @@ static bool pakManager(bool shared) {
 	int width, height;
 	if (!paksManager(machine, buttons, picture, &width, &height)) {
 		if (asked) {
-			struct retro_variable closed = { "armn64_pak_manager", "closed" };
+			struct retro_variable closed = { "arq_n64_pak_manager", "closed" };
 			environment(RETRO_ENVIRONMENT_SET_VARIABLE, &closed);
 			optionsForget();
 		}
@@ -1849,9 +1849,9 @@ static void applyOptions(void) {
 	// Reset Stick Calibration acts as it's set, then goes back to Off (or, where the frontend can't do
 	// that, acts again only after being set to Off).
 	static bool resetSet;
-	bool const reset = optionIs(environment, "armn64_stick_calibration_reset", "reset");
+	bool const reset = optionIs(environment, "arq_n64_stick_calibration_reset", "reset");
 	if (reset && !resetSet) {
-		struct retro_variable no = { "armn64_stick_calibration_reset", "no" };
+		struct retro_variable no = { "arq_n64_stick_calibration_reset", "no" };
 		environment(RETRO_ENVIRONMENT_SET_VARIABLE, &no);
 		optionsForget();
 		stickCalibrationReset();
@@ -1864,7 +1864,7 @@ static void applyOptions(void) {
 		expansionTold = true;
 	}
 	// The graphics context is the frontend's from when the game loaded, so Vulkan comes or goes only then.
-	bool const wantVulkan = optionIs(environment, "armn64_renderer", "vulkan");
+	bool const wantVulkan = optionIs(environment, "arq_n64_renderer", "vulkan");
 	if (wantVulkan == loadedVulkan) {
 		rendererTold = false;
 	} else if ((wantVulkan || !strcmp(renderer(), "gl")) && !rendererTold) {
@@ -1984,8 +1984,8 @@ void retro_run(void) {
 	readPorts();
 	stickCalibrationSave(false);
 	if (cheatCart && machine->cheat.flash) {
-		unsigned const button = optionIs(environment, "armn64_cheat_button", "l3") ? RETRO_DEVICE_ID_JOYPAD_L3
-		                        : optionIs(environment, "armn64_cheat_button", "disabled")   ? UINT_MAX
+		unsigned const button = optionIs(environment, "arq_n64_cheat_button", "l3") ? RETRO_DEVICE_ID_JOYPAD_L3
+		                        : optionIs(environment, "arq_n64_cheat_button", "disabled")   ? UINT_MAX
 		                                                                                     : RETRO_DEVICE_ID_JOYPAD_R3;
 		machine->cheat.button = button != UINT_MAX && inputState(0, RETRO_DEVICE_JOYPAD, 0, button);
 	}
@@ -1998,8 +1998,8 @@ void retro_run(void) {
 		}
 		machine->skip.behind = audioBehind;
 	}
-	machine->viFilters = optionIs(environment, "armn64_vi_filters", "on") ||
-	                     (!optionIs(environment, "armn64_vi_filters", "off") && machine->accuracy != ACCURACY_HLE && !machine->rdpGl);
+	machine->viFilters = optionIs(environment, "arq_n64_vi_filters", "on") ||
+	                     (!optionIs(environment, "arq_n64_vi_filters", "off") && machine->accuracy != ACCURACY_HLE && !machine->rdpGl);
 	cheatsApply(machine, &cheats);
 	n64RunField(machine);
 	int width = 0, height = 0;
