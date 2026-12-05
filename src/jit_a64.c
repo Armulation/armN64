@@ -213,6 +213,8 @@ struct Jit {
 	bool inside;
 	// The branch being compiled ends the block, and the one that did: w29 = taken (taken, a likely one).
 	bool endBranch, endTaken, endLikely;
+	// The block ends with JR or JALR, whose target is in x29 too.
+	bool endJr;
 	struct Exit exits[3 * 64];
 	int exitCount;
 	struct Slow slows[64];
@@ -1014,13 +1016,19 @@ static bool emitInline(struct Jit* j, uint32_t op, uint64_t pc, enum Kind* kind)
 				commit(j, rd, d);
 			}
 			return true;
-		case 0x08: case 0x09:
-			aStrX(e, readReg(j, rs), CPU, CPU_OFF(nextPc));
+		case 0x08: case 0x09: {
+			int const r = readReg(j, rs);
+			aStrX(e, r, CPU, CPU_OFF(nextPc));
+			if (j->endBranch) {
+				aMovX(e, 29, r);
+				j->endJr = true;
+			}
 			if (f == 0x09) {
 				setConst(j, rd, pc + 8);
 			}
 			*kind = BRANCH;
 			return true;
+		}
 		case 0x0F:
 			return true;
 		case 0x10: case 0x12:
@@ -1536,7 +1544,7 @@ struct Sites {
 	int count;
 };
 
-static void chain(struct Jit* j, struct Sites* miss);
+static void chain(struct Jit* j, struct Sites* miss, bool pcInX0);
 
 // The instruction through cpuJitStep, which adds its cycles. Leaves if it asks to or at the limit;
 // at the end of the block goes on to the next.
@@ -1615,7 +1623,7 @@ static void emitHelper(struct Jit* j, uint32_t op, uint64_t pc, uint32_t paddr, 
 	if (last) {
 		aLdrb(e, 0, CPU, CPU_OFF(nextInDelay));
 		aCbnz(e, 0, j->leave);
-		chain(j, NULL);
+		chain(j, NULL, false);
 	}
 }
 
@@ -2259,9 +2267,12 @@ static void leaveIf(struct Jit* j, struct Sites* miss, int cond) {
 // To the block at the pc: through the two entries kept after this code ({vaddr, gen, code}, the
 // latest first), else the jitTable (whose hit goes into the first entry), else the way out. The first
 // entry is checked here, the rest in the shared code (chainRest), which comes back on a miss.
-static void chain(struct Jit* j, struct Sites* miss) {
+// pcInX0: x0 has the pc already.
+static void chain(struct Jit* j, struct Sites* miss, bool pcInX0) {
 	struct Emitter* e = &j->e;
-	aLdrX(e, 0, CPU, CPU_OFF(pc));
+	if (!pcInX0) {
+		aLdrX(e, 0, CPU, CPU_OFF(pc));
+	}
 	aSxtw(e, 1, 0);
 	aDp(e, A_SUBS | W64, ZR, 1, 0, S_LSL, 0);
 	leaveIf(j, miss, C_NE);
@@ -2505,7 +2516,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 	j->cacheData = !n->compat && !n->fast;
 	j->fr = n->cpu.cop0[CP0_STATUS] & (1 << 26);
 	j->cu1Seen = j->frSeen = false;
-	j->endTaken = j->endLikely = false;
+	j->endTaken = j->endLikely = j->endJr = false;
 	j->cold = NULL;
 	j->arena = arena;
 	struct Emitter* e = &j->e;
@@ -2951,7 +2962,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 				}
 				// Its ways to the full state are conditional branches, which can't reach the hot code.
 				struct Sites coldFull = { .count = 0 };
-				chain(j, &coldFull);
+				chain(j, &coldFull, false);
 				for (int k = 0; k < coldFull.count; ++k) {
 					patchHere(e, coldFull.at[k]);
 				}
@@ -2963,6 +2974,8 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 					movConst(e, 0, x->to);
 				} else if (known) {
 					movConst(e, 0, ends[0]);
+				} else if (x->delay && x->last && j->endJr && !endCount) {
+					aMovX(e, 0, 29);
 				} else if (x->delay) {
 					aLdrX(e, 0, CPU, CPU_OFF(nextPc));
 				} else {
@@ -2981,7 +2994,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 				}
 				// A known kseg0 target is always linked to; mapped ones go on here when their page moved.
 				if (!known || ((uint32_t) (x->side ? x->to : ends[0]) & 0xC0000000u) != 0x80000000u) {
-					chain(j, &full);
+					chain(j, &full, !pollPass);
 				}
 			}
 			// The full state is cold.
@@ -3022,7 +3035,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 			aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
 			aBcond(e, C_LE, j->leave);
 			linkTo(j, x->to, NULL, false);
-			chain(j, NULL);
+			chain(j, NULL, false);
 		} else if (x->last && !(x->kind != PLAIN && !x->skip)) {
 			aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
 			aBcond(e, C_LE, j->leave);
@@ -3032,12 +3045,12 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 			for (int k = 0; k < endCount; ++k) {
 				linkTo(j, ends[k], NULL, false);
 			}
-			chain(j, NULL);
+			chain(j, NULL, false);
 		} else if (x->skip) {
 			aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
 			aBcond(e, C_LE, j->leave);
 			linkTo(j, x->pc + 8, NULL, false);
-			chain(j, NULL);
+			chain(j, NULL, false);
 		} else {
 			aB(e, j->leave);
 		}
