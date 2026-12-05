@@ -199,7 +199,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	  "Opaque triangles reach half a pixel further, closing cracks the background shows through.",
 	  NULL, "gl", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
 	{ "arq_n64_gl_coverage", "Edge Coverage", NULL,
-	  "The console's own edge antialiasing, worked out as the N64 does (with framebuffer fetch). Auto: at Native only, where it's exact; on an Adreno 610 it costs about 12% of OoT's speed on OpenGL and 4% on Vulkan, and much more at higher resolutions.",
+	  "The console's own edge antialiasing, worked out as the N64 does (with framebuffer fetch). Auto: at Native only, where it's exact, and off in Fastest; on an Adreno 610 it costs about 12% of OoT's speed on OpenGL and 4% on Vulkan, and much more at higher resolutions.",
 	  NULL, "gl", { { "auto", "Auto (Native Only)" }, { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "auto" },
 	{ "arq_n64_gl_shaders", "Shader Accuracy", NULL,
 	  "Fast: simpler shaders for weak GPUs; colors and textures can differ slightly from the console.",
