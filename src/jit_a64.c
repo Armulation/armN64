@@ -2259,6 +2259,14 @@ static void linkTo(struct Jit* j, uint64_t target, struct Sites* miss, bool know
 	}
 }
 
+// With the pc already target: to its block, or for a mapped page that moved, the lookup.
+static void linkKnown(struct Jit* j, uint64_t target) {
+	linkTo(j, target, NULL, true);
+	if (((uint32_t) target & 0xC0000000u) != 0x80000000u) {
+		chain(j, NULL, false);
+	}
+}
+
 static void leaveIf(struct Jit* j, struct Sites* miss, int cond) {
 	if (miss) {
 		miss->at[miss->count++] = aBcond(&j->e, cond, NULL);
@@ -3035,26 +3043,37 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 				storeConst(e, CPU_OFF(nextPc), x->pc + 8);
 			}
 		}
+		// With the state written, on to where the pc is: straight there when this exit knows where that
+		// is (a branch ending the block as w29 says), else after comparing it.
 		if (x->side) {
 			aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
 			aBcond(e, C_LE, j->leave);
-			linkTo(j, x->to, NULL, false);
-			chain(j, NULL, false);
+			linkKnown(j, x->to);
 		} else if (x->last && !(x->kind != PLAIN && !x->skip)) {
 			aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
 			aBcond(e, C_LE, j->leave);
 			if (pollPass) {
 				pollSkip(j, ops, count, vaddr, paddr, pollPass * (uint32_t) j->opCycles, reload, true);
 			}
-			for (int k = 0; k < endCount; ++k) {
-				linkTo(j, ends[k], NULL, false);
+			if (!pollPass && endCount == 1) {
+				linkKnown(j, ends[0]);
+			} else if (!pollPass && endCount == 2 && x->delay && (j->endTaken || j->endLikely)) {
+				uint8_t* notTaken = j->endTaken ? aCbz(e, 29, NULL) : NULL;
+				linkKnown(j, ends[0]);
+				if (notTaken) {
+					patchHere(e, notTaken);
+					linkKnown(j, ends[1]);
+				}
+			} else {
+				for (int k = 0; k < endCount; ++k) {
+					linkTo(j, ends[k], NULL, false);
+				}
+				chain(j, NULL, false);
 			}
-			chain(j, NULL, false);
 		} else if (x->skip) {
 			aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
 			aBcond(e, C_LE, j->leave);
-			linkTo(j, x->pc + 8, NULL, false);
-			chain(j, NULL, false);
+			linkKnown(j, x->pc + 8);
 		} else {
 			aB(e, j->leave);
 		}
