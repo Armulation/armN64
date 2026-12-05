@@ -215,6 +215,7 @@ struct Jit {
 	bool endBranch, endTaken, endLikely;
 	// The block ends with JR or JALR, whose target is in x29 too.
 	bool endJr;
+	const uint32_t* vpages;
 	struct Exit exits[3 * 64];
 	int exitCount;
 	struct Slow slows[64];
@@ -2216,11 +2217,13 @@ static void linkTo(struct Jit* j, uint64_t target, struct Sites* miss, bool know
 	uint8_t* moved = NULL;
 	bool mapped = ((uint32_t) target & 0xC0000000u) != 0x80000000u;
 	if (mapped) {
-		// The entry it was linked with in the MOVZ and MOVK before the jump, which jitLink sets.
+		// The entry it was linked with in the MOVZ and MOVK before the jump, which jitLink sets; until
+		// then the page's entry now, so the jump gets as far as linking.
+		uint32_t const now = j->vpages[(uint32_t) target >> 12];
 		aMovImm(e, 1, (uint32_t) target >> 12);
 		aLdst(e, L_LDR, 4, TLB, 1, L_UXTW | 0x1000);
-		emit32(e, 0x52800005u | 0xFFFFu << 5);
-		emit32(e, 0x72A00005u | 0xFFFFu << 5);
+		emit32(e, 0x52800005u | (now & 0xFFFF) << 5);
+		emit32(e, 0x72A00005u | (now >> 16) << 5);
 		aDp(e, A_SUBS, ZR, 4, 5, S_LSL, 0);
 		moved = aBcond(e, C_NE, NULL);
 	}
@@ -2517,6 +2520,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 	j->fr = n->cpu.cop0[CP0_STATUS] & (1 << 26);
 	j->cu1Seen = j->frSeen = false;
 	j->endTaken = j->endLikely = j->endJr = false;
+	j->vpages = n->vpages;
 	j->cold = NULL;
 	j->arena = arena;
 	struct Emitter* e = &j->e;
