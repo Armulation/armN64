@@ -208,6 +208,8 @@ struct Jit {
 	bool jumped;
 	// The branch being compiled is inside the block (w29 = taken).
 	bool inside;
+	// The branch being compiled ends the block, and the one that did: w29 = taken (taken, a likely one).
+	bool endBranch, endTaken, endLikely;
 	struct Exit exits[3 * 64];
 	int exitCount;
 	struct Slow slows[64];
@@ -1341,14 +1343,16 @@ static bool emitInline(struct Jit* j, uint32_t op, uint64_t pc, enum Kind* kind)
 	if (likely) {
 		exitAt(j, aBcond(e, cc ^ 1, NULL), pc, LIKELY, false, true);
 		storeConst(e, CPU_OFF(nextPc), target);
+		j->endLikely = j->endBranch;
 		*kind = LIKELY;
 	} else {
 		movConst(e, 2, pc + 8);
 		movConst(e, 3, target);
 		aCselX(e, 2, 3, 2, cc);
 		aStrX(e, 2, CPU, CPU_OFF(nextPc));
-		if (j->inside) {
+		if (j->inside || j->endBranch) {
 			aCset(e, 29, cc);
+			j->endTaken = j->endBranch;
 		}
 		*kind = BRANCH;
 	}
@@ -2486,6 +2490,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 	j->cacheData = !n->compat && !n->fast;
 	j->fr = n->cpu.cop0[CP0_STATUS] & (1 << 26);
 	j->cu1Seen = j->frSeen = false;
+	j->endTaken = j->endLikely = false;
 	j->cold = NULL;
 	j->arena = arena;
 	struct Emitter* e = &j->e;
@@ -2600,6 +2605,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 		j->interruptCheck = false;
 		j->jumped = false;
 		j->inside = inside;
+		j->endBranch = branch && !delay && k + 2 == count;
 		// A branch's I-cache check comes first (a likely branch not taken leaves inside it); the rest
 		// check after, so slow paths and Count reads see the cycles before this fetch.
 		if (lineStart && branch && !delay && !j->fast) {
@@ -2900,37 +2906,75 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 		// rest before anything reads it. The full state below where it goes back to C instead.
 		if (j->fast && !x->jumped && !x->skip && (x->side || (x->last && x->kind == PLAIN))) {
 			struct Sites full = { .count = 0 };
+			uint8_t* coldToFull = NULL;
 			aDp(e, A_SUBS | W64, ZR, LEFT, ZR, S_LSL, 0);
 			full.at[full.count++] = aBcond(e, C_LE, NULL);
 			// A block's one end (after a jump or no branch at all) is where its last exit goes.
 			bool known = x->side || (endCount == 1 && !pollPass);
-			if (x->side) {
-				movConst(e, 0, x->to);
-			} else if (known) {
-				movConst(e, 0, ends[0]);
-			} else if (x->delay) {
-				aLdrX(e, 0, CPU, CPU_OFF(nextPc));
-			} else {
-				movConst(e, 0, x->pc + 4);
-			}
-			aStrX(e, 0, CPU, CPU_OFF(pc));
-			if (x->side) {
-				linkTo(j, x->to, &full, true);
-			} else {
-				if (pollPass) {
-					pollSkip(j, ops, count, vaddr, paddr, pollPass * (uint32_t) j->opCycles, reload, true);
+			bool const twoWay = !x->side && x->delay && endCount == 2 && !pollPass && (j->endTaken || j->endLikely);
+			if (twoWay) {
+				// A conditional branch ending the block: straight to its target or past its delay slot, as
+				// w29 says, each a direct jump. Not linked yet, or a mapped page that moved: the lookup, in
+				// the cold code.
+				uint8_t* notTaken = j->endTaken ? aCbz(e, 29, NULL) : NULL;
+				struct Sites viaChain = { .count = 0 };
+				for (int k = 0; k < (notTaken ? 2 : 1); ++k) {
+					if (k) {
+						patchHere(e, notTaken);
+					}
+					movConst(e, 0, ends[k]);
+					aStrX(e, 0, CPU, CPU_OFF(pc));
+					linkTo(j, ends[k], &viaChain, true);
+					if (((uint32_t) ends[k] & 0xC0000000u) != 0x80000000u) {
+						viaChain.at[viaChain.count++] = aB(e, NULL);
+					}
 				}
-				for (int k = 0; k < endCount; ++k) {
-					linkTo(j, ends[k], &full, known);
+				struct Emitter const hotHere = j->e;
+				j->e = *j->cold;
+				for (int k = 0; k < viaChain.count; ++k) {
+					patchBranch(viaChain.at[k], e->p);
 				}
-			}
-			// A known kseg0 target is always linked to; mapped ones go on here when their page moved.
-			if (!known || ((uint32_t) (x->side ? x->to : ends[0]) & 0xC0000000u) != 0x80000000u) {
-				chain(j, &full);
+				// Its ways to the full state are conditional branches, which can't reach the hot code.
+				struct Sites coldFull = { .count = 0 };
+				chain(j, &coldFull);
+				for (int k = 0; k < coldFull.count; ++k) {
+					patchHere(e, coldFull.at[k]);
+				}
+				coldToFull = aB(e, NULL);
+				*j->cold = j->e;
+				j->e = hotHere;
+			} else {
+				if (x->side) {
+					movConst(e, 0, x->to);
+				} else if (known) {
+					movConst(e, 0, ends[0]);
+				} else if (x->delay) {
+					aLdrX(e, 0, CPU, CPU_OFF(nextPc));
+				} else {
+					movConst(e, 0, x->pc + 4);
+				}
+				aStrX(e, 0, CPU, CPU_OFF(pc));
+				if (x->side) {
+					linkTo(j, x->to, &full, true);
+				} else {
+					if (pollPass) {
+						pollSkip(j, ops, count, vaddr, paddr, pollPass * (uint32_t) j->opCycles, reload, true);
+					}
+					for (int k = 0; k < endCount; ++k) {
+						linkTo(j, ends[k], &full, known);
+					}
+				}
+				// A known kseg0 target is always linked to; mapped ones go on here when their page moved.
+				if (!known || ((uint32_t) (x->side ? x->to : ends[0]) & 0xC0000000u) != 0x80000000u) {
+					chain(j, &full);
+				}
 			}
 			// The full state is cold.
 			for (int k = 0; k < full.count; ++k) {
 				patchHere(e, full.at[k]);
+			}
+			if (coldToFull) {
+				patchBranch(coldToFull, e->p);
 			}
 			uint8_t* far = aB(e, NULL);
 			hot = j->e;
