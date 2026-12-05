@@ -6,6 +6,7 @@
 #include "x64/emit.h"
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
@@ -133,6 +134,8 @@ struct Miss {
 };
 
 struct Jit {
+	// n->vpages, for linkKnown.
+	const uint32_t* vpages;
 	struct Emitter e;
 	// The instruction being emitted: where its slow path (the interpreter) is entered from, the
 	// cycles it holds the pipeline for, and whether it wrote Status (ecx is then nonzero if that
@@ -1705,6 +1708,76 @@ static void chain(struct Jit* j) {
 	lookup(&j->e, j->leave);
 }
 
+// Up to this many jumps a block's exit leaves its fast way by.
+struct Sites {
+	uint8_t* at[16];
+	int count;
+};
+
+static void leaveTo(struct Emitter* e, struct Sites* fail, uint8_t* leave, int cc) {
+	if (fail) {
+		fail->at[fail->count++] = xJcc(e, cc, NULL);
+	} else {
+		xJcc(e, cc, leave);
+	}
+}
+
+// lookup, its misses to fail (or j->leave).
+static void lookupTo(struct Jit* j, struct Sites* fail) {
+	struct Emitter* e = &j->e;
+	xLoad(e, 8, RAX, CPU_AT(pc));
+	xMovsxd(e, RCX, R(RAX));
+	xAluRR(e, X_CMP, 8, R(RCX), RAX);
+	leaveTo(e, fail, j->leave, CC_NE);
+	xMovRR(e, 4, RCX, RAX);
+	xShiftI(e, X_SHR, 4, R(RCX), 2);
+	xAluI(e, X_AND, 4, R(RCX), JIT_TABLE_SIZE - 1);
+	xShiftI(e, X_SHL, 4, R(RCX), 4);
+	xLea(e, 8, RDX, MI(RBX, RCX, 1, (int32_t) offsetof(struct N64, jitTable)));
+	xAluRM(e, X_CMP, 4, RAX, M(RDX, (int32_t) offsetof(struct JitEntry, vaddr)));
+	leaveTo(e, fail, j->leave, CC_NE);
+	xLoad(e, 8, R8, N64_AT(vpages));
+	xMovRR(e, 4, RCX, RAX);
+	xShiftI(e, X_SHR, 4, R(RCX), 12);
+	xAluRM(e, X_ADD, 4, RAX, MI(R8, RCX, 4, 0));
+	xAluRM(e, X_CMP, 4, RAX, M(RDX, (int32_t) offsetof(struct JitEntry, gen)));
+	leaveTo(e, fail, j->leave, CC_NE);
+	xJmpM(e, M(RDX, (int32_t) offsetof(struct JitEntry, code)));
+}
+
+void* jitLink(struct N64* n, uint8_t* site, uint32_t vaddr);
+
+// With the pc already target: a jump that jitLink makes a direct one to its block. For code the TLB
+// maps, the page's vpages entry it was linked with is the CMP's immediate before it (the entry when
+// this was compiled until then); while the page maps elsewhere, and until it links, the lookup.
+static void linkKnown(struct Jit* j, uint64_t target, struct Sites* fail) {
+	struct Emitter* e = &j->e;
+	uint8_t* moved = NULL;
+	if (((uint32_t) target & 0xC0000000u) != 0x80000000u) {
+		uint32_t const page = (uint32_t) target >> 12;
+		xLoad(e, 8, RDX, N64_AT(vpages));
+		emitOp1(e, 4, 0x81, X_CMP, M(RDX, (int32_t) (page * 4)));
+		e32(e, j->vpages[page]);
+		moved = xJcc(e, CC_NE, NULL);
+	}
+	uint8_t* site = xJmp(e, NULL);
+	// The first time, to jitLink, which links it when the block is there.
+	patchHere(e, site);
+	xMovRR(e, 8, RDI, RBX);
+	xMovI64(e, RSI, (uint64_t) (uintptr_t) site);
+	xMovI(e, RDX, (uint32_t) target);
+	xMovI64(e, RAX, (uint64_t) (uintptr_t) jitLink);
+	xCallR(e, RAX);
+	xTest(e, 8, R(RAX), RAX);
+	uint8_t* missed = xJcc(e, CC_E, NULL);
+	xJmpR(e, RAX);
+	if (moved) {
+		patchHere(e, moved);
+	}
+	patchHere(e, missed);
+	lookupTo(j, fail);
+}
+
 // The arena starts with the way in, jitEnter(n, code), and the way out back to C.
 static uint8_t* arenaGet(struct N64* n) {
 	if (!n->jitArena) {
@@ -1756,11 +1829,43 @@ void jitReset(struct N64* n) {
 	if (n->jitArena) {
 		*coldUsed(n) = 0;
 	}
+	n->linkCount = 0;
 	++n->blockGen;
 }
 
 void jitUnlink(struct N64* n) {
+	for (uint32_t i = 0; i < n->linkCount; ++i) {
+		memcpy(n->links[i].site, &n->links[i].was, 4);
+	}
+	n->linkCount = 0;
 	n->linkGen = n->blockGen;
+}
+
+// From a block's jump to vaddr (linkKnown; site its displacement): its code, and the jump made a
+// direct one to it; NULL to go on to the lookup.
+void* jitLink(struct N64* n, uint8_t* site, uint32_t vaddr) {
+	struct JitEntry* je = &n->jitTable[(vaddr >> 2) & (JIT_TABLE_SIZE - 1)];
+	if (je->vaddr != vaddr || je->gen != jitTag(n, vaddr) || n->linkGen != n->blockGen) {
+		return NULL;
+	}
+	if (n->linkCount == n->linkCap) {
+		uint32_t cap = n->linkCap ? 2 * n->linkCap : 1024;
+		struct JitLink* links = realloc(n->links, cap * sizeof(*links));
+		if (!links) {
+			return je->code;
+		}
+		n->links = links;
+		n->linkCap = cap;
+	}
+	if ((vaddr & 0xC0000000u) != 0x80000000u) {
+		// The CMP's immediate, before its JNE (6 bytes) and this JMP's opcode.
+		memcpy(site - 11, &n->vpages[vaddr >> 12], 4);
+	}
+	uint32_t was;
+	memcpy(&was, site, 4);
+	n->links[n->linkCount++] = (struct JitLink) { (uint32_t*) (void*) site, was };
+	patchRel32(site, je->code);
+	return je->code;
 }
 
 // A thrown-away block's code starts again at jitRedispatch (any jump to it comes with the pc set).
@@ -1781,6 +1886,39 @@ void jitFree(struct N64* n) {
 
 const bool jitBranchesInside = false;
 
+// The block's end with the pc written: straight to where it goes when that's known (a jump, no branch,
+// or a branch to its target or past its delay slot, as the pc says), else through the lookup; what
+// can't go on to fail (or j->leave).
+static void toEnd(struct Jit* j, const struct Exit* x, const uint32_t* ops, uint32_t count, uint32_t vaddr, uint32_t paddr,
+                  uint32_t pollPass, int reload, struct Sites* fail) {
+	struct Emitter* e = &j->e;
+	uint64_t ends[2];
+	int endCount = 0;
+	uint32_t const endOp = count >= 2 ? ops[count - 2] : 0, endAt = vaddr + 4 * (count - 2);
+	if (count < 2 || !isBranchOp(endOp)) {
+		ends[endCount++] = sext32(vaddr + 4 * count);
+	} else if (endOp >> 26 == 0x02 || endOp >> 26 == 0x03) {
+		ends[endCount++] = sext32(((endAt + 4) & 0xF0000000) | ((endOp & 0x03FFFFFF) << 2));
+	} else if (endOp >> 26) {
+		ends[endCount++] = sext32(endAt + 4 + ((uint32_t) (int16_t) endOp << 2));
+		ends[endCount++] = sext32(vaddr + 4 * count);
+	}
+	if (pollPass) {
+		pollSkip(j, ops, count, vaddr, paddr, pollPass * (uint32_t) j->opCycles, reload);
+		lookupTo(j, fail);
+	} else if (endCount == 1) {
+		linkKnown(j, ends[0], fail);
+	} else if (endCount == 2 && x->delay) {
+		xAluI(e, X_CMP, 8, CPU_AT(pc), (int32_t) ends[0]);
+		uint8_t* notTaken = xJcc(e, CC_NE, NULL);
+		linkKnown(j, ends[0], fail);
+		patchHere(e, notTaken);
+		linkKnown(j, ends[1], fail);
+	} else {
+		lookupTo(j, fail);
+	}
+}
+
 // Leaving after an inline instruction: the state the interpreter would have after it.
 static void emitExit(struct Jit* j, const struct Exit* x, const uint32_t* ops, uint32_t count, uint32_t vaddr, uint32_t paddr,
                      uint32_t pollPass, int reload) {
@@ -1795,6 +1933,23 @@ static void emitExit(struct Jit* j, const struct Exit* x, const uint32_t* ops, u
 			xAluI(e, X_ADD, 8, R(R13), x->stall);
 		}
 		xStoreI(e, 1, CPU_AT(loadMark), x->mark);
+	}
+	// With HLE accuracy, on to the next block with only pc written: it writes the rest before anything
+	// reads it. The full state below where it goes back to C instead.
+	if (j->fast && !x->jumped && !x->skip && x->last && x->kind == PLAIN) {
+		struct Sites full = { .count = 0 };
+		xAluRR(e, X_CMP, 8, R(R13), R14);
+		full.at[full.count++] = xJcc(e, CC_AE, NULL);
+		if (x->delay) {
+			xLoad(e, 8, RAX, CPU_AT(nextPc));
+			xStore(e, 8, CPU_AT(pc), RAX);
+		} else {
+			storeConst(e, CPU_AT(pc), x->pc + 4);
+		}
+		toEnd(j, x, ops, count, vaddr, paddr, pollPass, reload, &full);
+		for (int k = 0; k < full.count; ++k) {
+			patchHere(e, full.at[k]);
+		}
 	}
 	storeConst(e, CPU_AT(curPc), x->pc);
 	xStoreI(e, 1, CPU_AT(inDelay), x->delay);
@@ -1818,10 +1973,11 @@ static void emitExit(struct Jit* j, const struct Exit* x, const uint32_t* ops, u
 	if (x->last && !(x->kind != PLAIN && !x->skip)) {
 		xAluRR(e, X_CMP, 8, R(R13), R14);
 		xJcc(e, CC_AE, j->leave);
-		if (pollPass) {
-			pollSkip(j, ops, count, vaddr, paddr, pollPass * (uint32_t) j->opCycles, reload);
-		}
-		chain(j);
+		toEnd(j, x, ops, count, vaddr, paddr, pollPass, reload, NULL);
+	} else if (x->skip) {
+		xAluRR(e, X_CMP, 8, R(R13), R14);
+		xJcc(e, CC_AE, j->leave);
+		linkKnown(j, x->pc + 8, NULL);
 	} else {
 		xJmp(e, j->leave);
 	}
@@ -1846,6 +2002,7 @@ void* jitCompile(struct N64* n, const uint32_t* ops, uint32_t count, uint32_t va
 	j->fast = n->fast;
 	j->fle = n->fast && n->fle;
 	j->ramSize = n->ramSize;
+	j->vpages = n->vpages;
 	pinSp = j->fle;
 	j->fr = n->cpu.cop0[CP0_STATUS] >> 26 & 1;
 	j->plainCount = n->countCycles == 2;
