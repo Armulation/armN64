@@ -113,11 +113,14 @@ static void storeN(struct Emitter* e, int rt, unsigned off, unsigned size) {
 
 // A 64-bit constant in as few instructions as it takes.
 static void movConst(struct Emitter* e, int rd, uint64_t v) {
-	if (v == sext32((uint32_t) v)) {
-		aMovImm(e, rd, (uint32_t) v);
-		if ((int32_t) v < 0) {
-			aSxtw(e, rd, rd);
+	if (v == sext32((uint32_t) v) && (int32_t) v < 0) {
+		// MOVN sets the bits above its 16 to ones, so a MOVK of bits 16-31 finishes it.
+		emit32(e, 0x92800000u | (uint32_t) (~v & 0xFFFF) << 5 | (uint32_t) rd);
+		if (((v >> 16) & 0xFFFF) != 0xFFFF) {
+			emit32(e, 0xF2A00000u | (uint32_t) ((v >> 16) & 0xFFFF) << 5 | (uint32_t) rd);
 		}
+	} else if (v == sext32((uint32_t) v)) {
+		aMovImm(e, rd, (uint32_t) v);
 	} else {
 		aMovImm64(e, rd, v);
 	}
@@ -1347,7 +1350,14 @@ static bool emitInline(struct Jit* j, uint32_t op, uint64_t pc, enum Kind* kind)
 		*kind = LIKELY;
 	} else {
 		movConst(e, 2, pc + 8);
-		movConst(e, 3, target);
+		int64_t const ahead = (int64_t) (target - (pc + 8));
+		if (ahead >= 0 && ahead < 4096) {
+			aDpImm(e, A_ADD_IMM | W64, 3, 2, (unsigned) ahead);
+		} else if (ahead < 0 && ahead > -4096) {
+			aDpImm(e, A_SUB_IMM | W64, 3, 2, (unsigned) -ahead);
+		} else {
+			movConst(e, 3, target);
+		}
 		aCselX(e, 2, 3, 2, cc);
 		aStrX(e, 2, CPU, CPU_OFF(nextPc));
 		if (j->inside || j->endBranch) {
@@ -1750,10 +1760,12 @@ static void emitMemory(struct Jit* j, struct Slow* slow) {
 	// write-backs reach memory, in C.
 	if (j->cacheData) {
 	} else if (isStore) {
-		// The page written: its byte in dirtyPages, after pageFlags.
-		aLsrImm(e, 1, 6, 12);
-		markWritten(e);
-		aLdst(e, L_LDRB, 1, PAGES, 1, L_UXTW);
+		// The page written: its byte in dirtyPages, after pageFlags. Its flags load first, so the mark
+		// goes on while they come.
+		aLsrImm(e, 2, 6, 12);
+		aLdst(e, L_LDRB, 1, PAGES, 2, L_UXTW);
+		aDp(e, A_ADD | W64, 2, PAGES, 2, S_LSL, 0);
+		aStrb(e, ZR, 2, N64_OFF(dirtyPages) - N64_OFF(pageFlags));
 		struct Miss* k = &j->codeChecks[j->codeCheckCount++];
 		k->site = aCbnz(e, 1, NULL);
 		k->resume = e->p;
@@ -2196,16 +2208,15 @@ static void linkTo(struct Jit* j, uint64_t target, struct Sites* miss, bool know
 	uint8_t* moved = NULL;
 	bool mapped = ((uint32_t) target & 0xC0000000u) != 0x80000000u;
 	if (mapped) {
+		// The entry it was linked with in the MOVZ and MOVK before the jump, which jitLink sets.
 		aMovImm(e, 1, (uint32_t) target >> 12);
 		aLdst(e, L_LDR, 4, TLB, 1, L_UXTW | 0x1000);
-		emit32(e, 0x18000005 | 4 << 5);
+		emit32(e, 0x52800005u | 0xFFFFu << 5);
+		emit32(e, 0x72A00005u | 0xFFFFu << 5);
 		aDp(e, A_SUBS, ZR, 4, 5, S_LSL, 0);
 		moved = aBcond(e, C_NE, NULL);
 	}
 	uint8_t* site = aB(e, NULL);
-	if (mapped) {
-		emit32(e, UINT32_MAX);
-	}
 	// The call, run once, goes with the cold code when there is some; a miss comes back here.
 	struct Emitter* c = j->cold ? j->cold : e;
 	uint8_t* missed = NULL;
@@ -2437,8 +2448,12 @@ void* jitLink(struct N64* n, uint32_t* site, uint32_t vaddr) {
 	if (je->vaddr != vaddr || je->gen != jitTag(n, vaddr) || n->linkGen != n->blockGen) {
 		return NULL;
 	}
+	uint32_t* from = site;
 	if ((vaddr & 0xC0000000u) != 0x80000000u) {
-		site[1] = n->vpages[vaddr >> 12];
+		uint32_t const v = n->vpages[vaddr >> 12];
+		site[-4] = (site[-4] & ~(0xFFFFu << 5)) | (v & 0xFFFF) << 5;
+		site[-3] = (site[-3] & ~(0xFFFFu << 5)) | (v >> 16) << 5;
+		from = site - 4;
 	}
 	if (n->linkCount == n->linkCap) {
 		uint32_t cap = n->linkCap ? 2 * n->linkCap : 1024;
@@ -2451,7 +2466,7 @@ void* jitLink(struct N64* n, uint32_t* site, uint32_t vaddr) {
 	}
 	n->links[n->linkCount++] = (struct JitLink) { site, *site };
 	*site = 0x14000000 | ((uint32_t) (((uint8_t*) je->code - (uint8_t*) site) >> 2) & 0x03FFFFFF);
-	__builtin___clear_cache((char*) site, (char*) (site + 1));
+	__builtin___clear_cache((char*) from, (char*) (site + 1));
 	return je->code;
 }
 
